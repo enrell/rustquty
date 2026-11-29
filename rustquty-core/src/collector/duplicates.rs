@@ -3,14 +3,12 @@
 // This collector tokenizes Rust source and detects repeated blocks of code using
 // exact sliding-window matches over normalized token streams.
 
-use super::{Collector, CollectorError, CollectorOutput, is_scannable_rust_file};
+use super::{Collector, CollectorError, CollectorOutput, collect_native_source, read_rust_source};
 use crate::context::Context;
 use crate::schema::{DuplicateBlock, DuplicateOccurrence};
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use std::collections::HashMap;
-use std::fs;
-use std::path::Path;
-use walkdir::WalkDir;
+use std::path::PathBuf;
 
 pub struct DuplicatesCollector;
 
@@ -61,25 +59,27 @@ impl Collector for DuplicatesCollector {
     }
 
     fn collect(&self, ctx: &Context) -> Result<CollectorOutput, CollectorError> {
+        collect_native_source(self, ctx)
+    }
+
+    fn requires_source_files(&self) -> bool {
+        true
+    }
+
+    fn collect_with_sources(
+        &self,
+        ctx: &Context,
+        sources: &[PathBuf],
+    ) -> Result<CollectorOutput, CollectorError> {
         let start = std::time::Instant::now();
 
         let mut files = Vec::new();
 
-        for entry in WalkDir::new(&ctx.workspace_root)
-            .into_iter()
-            .filter_map(|e| e.ok())
-        {
-            let path = entry.path();
-            if !is_scannable_rust_file(path) {
-                continue;
-            }
-            let Ok(content) = fs::read_to_string(path) else {
-                continue;
-            };
-            let path = relative_path(path, &ctx.workspace_root);
+        for path in sources {
+            let content = read_rust_source(ctx, path)?;
             let tokens = tokenize_source(&content);
             files.push(SourceFile {
-                path,
+                path: path.to_string_lossy().into_owned(),
                 total_lines: content.lines().count() as u32,
                 tokens,
             });
@@ -121,13 +121,6 @@ impl Collector for DuplicatesCollector {
             stderr: String::new(),
         })
     }
-}
-
-fn relative_path(path: &Path, workspace_root: &Path) -> String {
-    path.strip_prefix(workspace_root)
-        .unwrap_or(path)
-        .to_string_lossy()
-        .to_string()
 }
 
 fn tokenize_source(content: &str) -> Vec<TokenInfo> {
@@ -364,8 +357,17 @@ fn build_duplicate_blocks(
         b.lines
             .cmp(&a.lines)
             .then_with(|| b.occurrences.len().cmp(&a.occurrences.len()))
+            .then_with(|| b.tokens.cmp(&a.tokens))
+            .then_with(|| {
+                fn key(item: &DuplicateOccurrence) -> (&str, u32, u32) {
+                    (&item.file, item.start_line, item.end_line)
+                }
+                a.occurrences
+                    .iter()
+                    .map(key)
+                    .cmp(b.occurrences.iter().map(key))
+            })
     });
-
     let omitted = blocks.len().saturating_sub(DUPLICATE_BLOCK_DETAIL_CAP) as u32;
     blocks.truncate(DUPLICATE_BLOCK_DETAIL_CAP);
     (blocks, omitted)

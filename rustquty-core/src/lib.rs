@@ -4,6 +4,7 @@ pub mod config;
 pub mod context;
 pub mod gate;
 pub mod schema;
+pub mod source;
 pub mod util;
 
 pub use baseline::*;

@@ -1,12 +1,10 @@
 //! LOC collector — measures lines of code metrics.
 
-use super::{Collector, CollectorError, CollectorOutput, is_scannable_rust_file};
+use super::{Collector, CollectorError, CollectorOutput, collect_native_source, read_rust_source};
 use crate::config::LocConfig;
 use crate::context::Context;
 use crate::schema::LongLineDetail;
-use std::fs;
-use std::path::Path;
-use walkdir::WalkDir;
+use std::path::PathBuf;
 
 pub struct LocCollector {
     max_line_length: usize,
@@ -39,6 +37,18 @@ impl Collector for LocCollector {
     }
 
     fn collect(&self, ctx: &Context) -> Result<CollectorOutput, CollectorError> {
+        collect_native_source(self, ctx)
+    }
+
+    fn requires_source_files(&self) -> bool {
+        true
+    }
+
+    fn collect_with_sources(
+        &self,
+        ctx: &Context,
+        sources: &[PathBuf],
+    ) -> Result<CollectorOutput, CollectorError> {
         let start = std::time::Instant::now();
 
         let mut total_lines: u32 = 0;
@@ -53,25 +63,15 @@ impl Collector for LocCollector {
         let mut long_line_details: Vec<LongLineDetail> = Vec::new();
         let mut long_line_details_omitted: u32 = 0;
 
-        // Walk all Rust files recursively
-        for entry in WalkDir::new(&ctx.workspace_root)
-            .into_iter()
-            .filter_map(|e| e.ok())
-        {
-            let path = entry.path();
-            if !is_scannable_rust_file(path) {
-                continue;
-            }
-            let Ok(content) = fs::read_to_string(path) else {
-                continue;
-            };
+        for path in sources {
+            let content = read_rust_source(ctx, path)?;
 
             files += 1;
             let lines: Vec<&str> = content.lines().collect();
             total_lines += lines.len() as u32;
 
             // Track module/file lines
-            let file_name = relative_path(path, &ctx.workspace_root);
+            let file_name = path.to_string_lossy().into_owned();
 
             let mut file_has_long_line = false;
             let mut in_block_comment = false;
@@ -154,13 +154,6 @@ impl Collector for LocCollector {
             stderr: String::new(),
         })
     }
-}
-
-fn relative_path(path: &Path, workspace_root: &Path) -> String {
-    path.strip_prefix(workspace_root)
-        .unwrap_or(path)
-        .to_string_lossy()
-        .to_string()
 }
 
 impl Default for LocCollector {

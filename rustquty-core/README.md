@@ -66,6 +66,12 @@ let config = GateConfig {
 let report = Gate::run_with_config(&summary, &baseline, Some(&config));
 ```
 
+## Native source scope
+
+`source::discover_rust_sources(&ctx, &scan)` returns sorted project-relative paths. The four native source collectors share that list through `execute_collectors_with_scan`, which skips discovery when no enabled collector needs source files and returns an error if native analysis cannot complete. `execute_collectors` uses the default scan scope and reports discovery failures through the native collectors' error statuses.
+
+`ConfigScan` defines the `[scan]` settings. A relative `Context::output_dir` resolves against the project root for discovery. Cargo tools continue to select their own source files.
+
 ## Modules
 
 | Module | Description |
@@ -75,6 +81,7 @@ let report = Gate::run_with_config(&summary, &baseline, Some(&config));
 | `context` | Runtime context (profile, paths, disabled collectors) |
 | `gate` | Gate logic for comparing metrics against baselines |
 | `schema` | JSON schemas for MetricsSummary, Baseline, QualityReport |
+| `source` | Gitignore-aware discovery and project-relative scan globs |
 | `baseline` | Baseline file creation and update |
 | `util` | Shared utilities (ISO-8601 timestamps) |
 
