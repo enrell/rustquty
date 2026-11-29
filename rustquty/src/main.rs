@@ -1,6 +1,7 @@
 //! rustquty CLI — local-first quality scanner for Rust projects.
 
 mod collectors;
+mod diagnostics;
 
 use anyhow::{Context as _, Result, bail};
 use clap::{Parser, Subcommand};
@@ -13,6 +14,8 @@ use rustquty_core::{
 };
 use std::path::PathBuf;
 use std::process::ExitCode;
+
+const DEFAULT_MAX_DIAGNOSTICS: usize = 20;
 
 /// Detect Rust edition from Cargo.toml
 fn detect_rust_edition(workspace_root: &PathBuf) -> String {
@@ -105,6 +108,10 @@ struct Cli {
     #[arg(long, short = 'v', global = true)]
     verbose: bool,
 
+    /// Detailed human diagnostics per collector (default: 20, 0: unlimited)
+    #[arg(long, global = true)]
+    max_diagnostics: Option<usize>,
+
     /// Disable a specific collector (can be specified multiple times)
     #[arg(long, global = true, value_delimiter = ',')]
     disable_collector: Vec<String>,
@@ -172,6 +179,10 @@ fn run() -> Result<ExitCode> {
         |dir| cwd.join(dir),
     );
     let mut ctx = Context::new(project_dir).with_output_dir(output_dir.clone());
+    let max_diagnostics = cli
+        .max_diagnostics
+        .or(config.output.max_diagnostics)
+        .unwrap_or(DEFAULT_MAX_DIAGNOSTICS);
 
     if cli.list_files {
         if cli.command.is_some() {
@@ -271,6 +282,9 @@ fn run() -> Result<ExitCode> {
                 println!("{}", json);
             } else {
                 print_human_summary(&summary);
+                if cli.verbose {
+                    diagnostics::print(&summary, max_diagnostics, &path);
+                }
             }
         }
 
@@ -291,7 +305,10 @@ fn run() -> Result<ExitCode> {
             if cli.json {
                 println!("{}", json);
             } else {
-                print_human_report(&report, Some(&summary), cli.verbose);
+                print_human_report(&report);
+                if cli.verbose {
+                    diagnostics::print(&summary, max_diagnostics, &summary_path);
+                }
             }
 
             if matches!(report.gate_result, GateResult::Fail) {
@@ -326,7 +343,10 @@ fn run() -> Result<ExitCode> {
             if cli.json {
                 println!("{}", report_json);
             } else {
-                print_human_report(&report, Some(&summary), cli.verbose);
+                print_human_report(&report);
+                if cli.verbose {
+                    diagnostics::print(&summary, max_diagnostics, &path);
+                }
             }
 
             if matches!(report.gate_result, GateResult::Fail) {
@@ -518,7 +538,7 @@ fn print_human_summary(summary: &MetricsSummary) {
     );
 }
 
-fn print_human_report(report: &QualityReport, summary: Option<&MetricsSummary>, verbose: bool) {
+fn print_human_report(report: &QualityReport) {
     println!("────────────────────────────────────────────────────");
     let s = &report.summary;
     println!(
@@ -544,91 +564,6 @@ fn print_human_report(report: &QualityReport, summary: Option<&MetricsSummary>, 
                 "  - {}: {} (baseline: {}, current: {})",
                 v.collector, v.metric, v.baseline_value, v.current_value
             );
-        }
-    }
-
-    // Show detailed violations from metrics if available
-    if verbose {
-        if let Some(metrics) = summary {
-            let size_v = &metrics.collectors.size.violations;
-            if !size_v.is_empty() {
-                println!("\nsize violations:");
-                for v in size_v {
-                    let loc = if v.function.is_some() {
-                        format!("{}:{}", v.file, v.line)
-                    } else {
-                        v.file.clone()
-                    };
-                    println!(
-                        "  {}:{}  {} ({} > {})  [{}]",
-                        v.rule_id, loc, v.message, v.actual, v.threshold, v.severity
-                    );
-                }
-            }
-
-            let cx_v = &metrics.collectors.complexity.violations;
-            if !cx_v.is_empty() {
-                println!("\ncomplexity violations:");
-                for v in cx_v {
-                    let loc = if v.function.is_some() {
-                        format!("{}:{}", v.file, v.line)
-                    } else {
-                        v.file.clone()
-                    };
-                    println!(
-                        "  {}:{}  {} ({} > {})  [{}]",
-                        v.rule_id, loc, v.message, v.actual, v.threshold, v.severity
-                    );
-                }
-            }
-
-            if metrics.collectors.loc.long_lines > 0 {
-                println!(
-                    "\nloc: {} lines exceed max length ({})",
-                    metrics.collectors.loc.long_lines,
-                    metrics.collectors.loc.max_line_length_allowed
-                );
-                for detail in &metrics.collectors.loc.long_line_details {
-                    println!(
-                        "  {}:{}  length {} > {}",
-                        detail.file, detail.line, detail.length, detail.threshold
-                    );
-                }
-                if metrics.collectors.loc.long_line_details_omitted > 0 {
-                    println!(
-                        "  ... {} additional long line(s) omitted",
-                        metrics.collectors.loc.long_line_details_omitted
-                    );
-                }
-            }
-
-            if metrics.collectors.duplicates.duplicate_lines > 0 {
-                println!(
-                    "\nduplicates: {} duplicate line(s) across {} file(s)",
-                    metrics.collectors.duplicates.duplicate_lines,
-                    metrics.collectors.duplicates.files_with_duplicates
-                );
-                for block in &metrics.collectors.duplicates.duplicate_blocks {
-                    println!(
-                        "  block: {} line(s), {} token(s), {} occurrence(s)",
-                        block.lines,
-                        block.tokens,
-                        block.occurrences.len()
-                    );
-                    for occurrence in &block.occurrences {
-                        println!(
-                            "    {}:{}-{}",
-                            occurrence.file, occurrence.start_line, occurrence.end_line
-                        );
-                    }
-                }
-                if metrics.collectors.duplicates.duplicate_blocks_omitted > 0 {
-                    println!(
-                        "  ... {} additional duplicate block(s) omitted",
-                        metrics.collectors.duplicates.duplicate_blocks_omitted
-                    );
-                }
-            }
         }
     }
 }

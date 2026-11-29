@@ -131,3 +131,87 @@ fn empty_scope_and_invalid_config_have_explicit_exit_codes() {
     assert_code(&missing, 2);
     assert!(String::from_utf8_lossy(&missing.stderr).contains("cannot resolve project directory"));
 }
+
+#[test]
+fn human_limits_preserve_complete_metrics_and_gate_exit_codes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "rustquty.toml",
+        "[output]\nmax-diagnostics = 2\n[gate.defaults]\nmax-lines-per-file = 1\nmax-line-length = 12\n",
+    );
+    let source = format!(
+        "pub fn fixture() {{\n{}}}\n{}",
+        "let _ = [1, 2, 3, 4, 5];\n".repeat(12),
+        "// a line that exceeds the configured limit\n".repeat(230)
+    );
+    for path in ["src/z.rs", "src/a.rs", "src/m.rs"] {
+        write(root, path, &source);
+    }
+
+    let collect = run(root, &["--json", "--max-diagnostics", "1", "collect"]);
+    assert_code(&collect, 0);
+    let metrics: Value = serde_json::from_slice(&collect.stdout).unwrap();
+    let loc = &metrics["collectors"]["loc"];
+    let long_lines = loc["longLines"].as_u64().unwrap();
+    assert!(long_lines > 200);
+    assert_eq!(
+        loc["longLineDetails"].as_array().unwrap().len() as u64,
+        long_lines
+    );
+    assert_eq!(loc["longLineDetailsOmitted"], 0);
+    assert_eq!(
+        metrics["collectors"]["size"]["violations"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+
+    assert_code(&run(root, &["init-baseline"]), 0);
+    let baseline_path = root.join("quality/baseline.json");
+    let baseline = fs::read(&baseline_path).unwrap();
+    assert_code(&run(root, &["init-baseline"]), 2);
+    let limited = run(root, &["qa", "--verbose"]);
+    assert_code(&limited, 1);
+    assert_eq!(fs::read(&baseline_path).unwrap(), baseline);
+    let human = String::from_utf8(limited.stdout).unwrap();
+    assert!(human.contains("Size violations: 3"));
+    assert!(human.contains("Displayed: 2, omitted: 1"));
+    assert!(human.contains(&format!("Displayed: 2, omitted: {}", long_lines - 2)));
+    assert!(human.contains("Duplicate block occurrences: 3"));
+    assert!(human.contains("Full metrics report:"));
+    let sorted = PathBuf::from("src").join("a.rs");
+    assert!(human.contains(&format!("{}:1 size:max-lines-per-file", sorted.display())));
+
+    let override_limit = run(root, &["qa", "--verbose", "--max-diagnostics", "1"]);
+    assert_code(&override_limit, 1);
+    let overridden = String::from_utf8(override_limit.stdout).unwrap();
+    assert!(overridden.contains("Displayed: 1, omitted: 2"));
+    assert!(overridden.contains(&format!("Displayed: 1, omitted: {}", long_lines - 1)));
+    let repeated = run(root, &["qa", "--verbose", "--max-diagnostics", "1"]);
+    assert_eq!(String::from_utf8(repeated.stdout).unwrap(), overridden);
+
+    let unlimited = run(root, &["gate", "--verbose", "--max-diagnostics", "0"]);
+    assert_code(&unlimited, 1);
+    assert!(
+        String::from_utf8_lossy(&unlimited.stdout)
+            .contains(&format!("Displayed: {long_lines}, omitted: 0"))
+    );
+
+    let json = run(
+        root,
+        &["qa", "--json", "--verbose", "--max-diagnostics", "1"],
+    );
+    assert_code(&json, 1);
+    let report: Value = serde_json::from_slice(&json.stdout).unwrap();
+    let on_disk: Value =
+        serde_json::from_slice(&fs::read(root.join("quality/qualityReport.json")).unwrap())
+            .unwrap();
+    assert_eq!(report, on_disk);
+    let summary: Value =
+        serde_json::from_slice(&fs::read(root.join("quality/metricsSummary.json")).unwrap())
+            .unwrap();
+    assert_eq!(summary["collectors"], metrics["collectors"]);
+}

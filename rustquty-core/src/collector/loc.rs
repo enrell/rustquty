@@ -11,7 +11,6 @@ pub struct LocCollector {
 }
 
 const DEFAULT_MAX_LINE_LENGTH: usize = 120;
-const LONG_LINE_DETAIL_CAP: usize = 200;
 
 impl LocCollector {
     pub fn new() -> Self {
@@ -61,7 +60,6 @@ impl Collector for LocCollector {
         let mut files_with_long_lines: u32 = 0;
         let mut long_line_files: Vec<String> = Vec::new();
         let mut long_line_details: Vec<LongLineDetail> = Vec::new();
-        let mut long_line_details_omitted: u32 = 0;
 
         for path in sources {
             let content = read_rust_source(ctx, path)?;
@@ -86,16 +84,12 @@ impl Collector for LocCollector {
                 if line_len > self.max_line_length {
                     long_lines += 1;
                     file_has_long_line = true;
-                    if long_line_details.len() < LONG_LINE_DETAIL_CAP {
-                        long_line_details.push(LongLineDetail {
-                            file: file_name.clone(),
-                            line: line_idx as u32 + 1,
-                            length: line_len,
-                            threshold: self.max_line_length,
-                        });
-                    } else {
-                        long_line_details_omitted += 1;
-                    }
+                    long_line_details.push(LongLineDetail {
+                        file: file_name.clone(),
+                        line: line_idx as u32 + 1,
+                        length: line_len,
+                        threshold: self.max_line_length,
+                    });
                 }
 
                 if trimmed.is_empty() {
@@ -144,7 +138,7 @@ impl Collector for LocCollector {
             "filesWithLongLines": files_with_long_lines,
             "longLineFiles": long_line_files,
             "longLineDetails": long_line_details,
-            "longLineDetailsOmitted": long_line_details_omitted,
+            "longLineDetailsOmitted": 0,
         });
 
         Ok(CollectorOutput {

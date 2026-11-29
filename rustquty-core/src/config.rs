@@ -173,6 +173,9 @@ pub struct LocConfig {
 pub struct ConfigOutput {
     #[serde(default)]
     pub dir: Option<String>,
+    /// Maximum detailed diagnostics per collector in human output. Zero is unlimited.
+    #[serde(default)]
+    pub max_diagnostics: Option<usize>,
 }
 
 impl Config {

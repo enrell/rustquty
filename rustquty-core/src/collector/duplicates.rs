@@ -14,7 +14,6 @@ pub struct DuplicatesCollector;
 
 const MIN_DUPLICATE_TOKENS: usize = 100;
 const MIN_DUPLICATE_LINES: u32 = 6;
-const DUPLICATE_BLOCK_DETAIL_CAP: usize = 100;
 
 #[derive(Debug, Clone)]
 struct TokenInfo {
@@ -95,8 +94,7 @@ impl Collector for DuplicatesCollector {
             .map(|(idx, _)| files[idx].path.clone())
             .collect();
         let files_with_duplicates = duplicate_files.len() as u32;
-        let (duplicate_blocks, duplicate_blocks_omitted) =
-            build_duplicate_blocks(&files, &intervals_by_file);
+        let duplicate_blocks = build_duplicate_blocks(&files, &intervals_by_file);
         let duration_ms = start.elapsed().as_millis() as u64;
 
         let status = if duplicate_lines > 0 {
@@ -111,7 +109,7 @@ impl Collector for DuplicatesCollector {
             "filesWithDuplicates": files_with_duplicates,
             "duplicateFiles": duplicate_files,
             "duplicateBlocks": duplicate_blocks,
-            "duplicateBlocksOmitted": duplicate_blocks_omitted,
+            "duplicateBlocksOmitted": 0,
         });
 
         Ok(CollectorOutput {
@@ -307,7 +305,7 @@ fn count_duplicate_lines(files: &[SourceFile], intervals_by_file: &[Vec<TokenInt
 fn build_duplicate_blocks(
     files: &[SourceFile],
     intervals_by_file: &[Vec<TokenInterval>],
-) -> (Vec<DuplicateBlock>, u32) {
+) -> Vec<DuplicateBlock> {
     let mut occurrences_by_block: HashMap<String, Vec<DuplicateOccurrence>> = HashMap::new();
     let mut metadata_by_block: HashMap<String, (u32, u32)> = HashMap::new();
 
@@ -368,9 +366,7 @@ fn build_duplicate_blocks(
                     .cmp(b.occurrences.iter().map(key))
             })
     });
-    let omitted = blocks.len().saturating_sub(DUPLICATE_BLOCK_DETAIL_CAP) as u32;
-    blocks.truncate(DUPLICATE_BLOCK_DETAIL_CAP);
-    (blocks, omitted)
+    blocks
 }
 
 fn line_interval(file: &SourceFile, interval: &TokenInterval) -> Option<(u32, u32)> {
@@ -491,5 +487,40 @@ fn second() {
         let duplicate_lines = details["duplicateLines"].as_u64().unwrap();
         let total_lines = details["totalLines"].as_u64().unwrap();
         assert!(duplicate_lines <= total_lines);
+    }
+
+    #[test]
+    fn reports_every_duplicate_block_in_deterministic_order() {
+        let files: Vec<_> = (0..202)
+            .map(|index| SourceFile {
+                path: format!("src/file_{index:03}.rs"),
+                total_lines: 10,
+                tokens: (0..MIN_DUPLICATE_TOKENS)
+                    .map(|token| TokenInfo {
+                        normalized: format!("group_{}", index / 2),
+                        line: (token / 10 + 1) as u32,
+                    })
+                    .collect(),
+            })
+            .collect();
+        let intervals = vec![
+            vec![TokenInterval {
+                start_token: 0,
+                end_token: MIN_DUPLICATE_TOKENS,
+            }];
+            files.len()
+        ];
+
+        let blocks = build_duplicate_blocks(&files, &intervals);
+        assert_eq!(blocks.len(), 101);
+        assert_eq!(
+            blocks.first().unwrap().occurrences[0].file,
+            "src/file_000.rs"
+        );
+        assert_eq!(
+            blocks.last().unwrap().occurrences[0].file,
+            "src/file_200.rs"
+        );
+        assert_eq!(build_duplicate_blocks(&files, &intervals), blocks);
     }
 }

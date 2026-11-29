@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Configure native source scope with `[scan]` and inspect the sorted paths with `--list-files` or `--json --list-files`.
+- Set a per-collector verbose diagnostic limit with `[output].max-diagnostics` or `--max-diagnostics`.
+
+### Changed
+
+- LOC, size, complexity, and duplication share one Gitignore-aware source list. Traversal failures and empty native scans return an execution error.
+- Size and complexity diagnostics include project-relative paths. Long-line and duplicate block details are fully retained in JSON.
+- The CLI uses the configured report directory and excludes it from native discovery when it is inside the project.
+
 ## [0.4.3] - 2026-06-28
 
 ### Changed

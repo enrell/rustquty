@@ -53,6 +53,16 @@ max-clippy-warnings = 0
 # ESLint default: 80, rustfmt default: 120
 max-line-length = 120
 
+[scan]
+# Apply project Git ignore rules, including nested .gitignore files.
+respect-gitignore = true
+# Omit include or use [] to accept all eligible Rust files.
+include = ["**/*.rs"]
+# Exclusions take precedence. Adjust these examples to match your project.
+exclude = [".cache/**", "vendor/**", "generated/**", "**/generated_*.rs"]
+
 [output]
 # Override default quality/ output directory
 # dir = "quality"
+# Detailed diagnostics per collector in verbose terminal output. Use 0 for unlimited.
+max-diagnostics = 20
