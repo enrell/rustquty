@@ -26,6 +26,72 @@ impl LocCollector {
     }
 }
 
+#[derive(Default)]
+struct LocTotals {
+    total_lines: u32,
+    code_lines: u32,
+    comment_lines: u32,
+    blank_lines: u32,
+    long_lines: u32,
+    files: u32,
+    max_line_len_found: usize,
+    files_with_long_lines: u32,
+    long_line_files: Vec<String>,
+    long_line_details: Vec<LongLineDetail>,
+}
+
+impl LocTotals {
+    fn scan_file(&mut self, file_name: String, content: &str, max_line_length: usize) {
+        self.files += 1;
+        let mut file_has_long_line = false;
+        let mut in_block_comment = false;
+
+        for (line_idx, line) in content.lines().enumerate() {
+            self.total_lines += 1;
+            let line_len = line.chars().count();
+            self.max_line_len_found = self.max_line_len_found.max(line_len);
+
+            if line_len > max_line_length {
+                self.long_lines += 1;
+                file_has_long_line = true;
+                self.long_line_details.push(LongLineDetail {
+                    file: file_name.clone(),
+                    line: line_idx as u32 + 1,
+                    length: line_len,
+                    threshold: max_line_length,
+                });
+            }
+
+            self.classify_line(line.trim(), &mut in_block_comment);
+        }
+
+        if file_has_long_line {
+            self.files_with_long_lines += 1;
+            self.long_line_files.push(file_name);
+        }
+    }
+
+    fn classify_line(&mut self, trimmed: &str, in_block_comment: &mut bool) {
+        if trimmed.is_empty() {
+            self.blank_lines += 1;
+        } else if *in_block_comment {
+            self.comment_lines += 1;
+            if trimmed.ends_with("*/") {
+                *in_block_comment = false;
+            }
+        } else if trimmed.starts_with("//") {
+            self.comment_lines += 1;
+        } else if trimmed.starts_with("/*") {
+            self.comment_lines += 1;
+            if !trimmed.ends_with("*/") {
+                *in_block_comment = true;
+            }
+        } else {
+            self.code_lines += 1;
+        }
+    }
+}
+
 impl Collector for LocCollector {
     fn name(&self) -> &'static str {
         "loc"
@@ -49,101 +115,38 @@ impl Collector for LocCollector {
         sources: &[PathBuf],
     ) -> Result<CollectorOutput, CollectorError> {
         let start = std::time::Instant::now();
-
-        let mut total_lines: u32 = 0;
-        let mut code_lines: u32 = 0;
-        let mut comment_lines: u32 = 0;
-        let mut blank_lines: u32 = 0;
-        let mut long_lines: u32 = 0;
-        let mut files: u32 = 0;
-        let mut max_line_len_found: usize = 0;
-        let mut files_with_long_lines: u32 = 0;
-        let mut long_line_files: Vec<String> = Vec::new();
-        let mut long_line_details: Vec<LongLineDetail> = Vec::new();
+        let mut totals = LocTotals::default();
 
         for path in sources {
             let content = read_rust_source(ctx, path)?;
-
-            files += 1;
-            let lines: Vec<&str> = content.lines().collect();
-            total_lines += lines.len() as u32;
-
-            // Track module/file lines
             let file_name = path.to_string_lossy().into_owned();
-
-            let mut file_has_long_line = false;
-            let mut in_block_comment = false;
-            for (line_idx, line) in lines.iter().enumerate() {
-                let trimmed = line.trim();
-                let line_len = line.len();
-
-                if line_len > max_line_len_found {
-                    max_line_len_found = line_len;
-                }
-
-                if line_len > self.max_line_length {
-                    long_lines += 1;
-                    file_has_long_line = true;
-                    long_line_details.push(LongLineDetail {
-                        file: file_name.clone(),
-                        line: line_idx as u32 + 1,
-                        length: line_len,
-                        threshold: self.max_line_length,
-                    });
-                }
-
-                if trimmed.is_empty() {
-                    blank_lines += 1;
-                } else if in_block_comment {
-                    comment_lines += 1;
-                    if trimmed.ends_with("*/") {
-                        in_block_comment = false;
-                    }
-                } else if trimmed.starts_with("//") {
-                    comment_lines += 1;
-                } else if trimmed.starts_with("/*") {
-                    comment_lines += 1;
-                    if !trimmed.ends_with("*/") {
-                        in_block_comment = true;
-                    }
-                } else {
-                    code_lines += 1;
-                }
-            }
-
-            if file_has_long_line {
-                files_with_long_lines += 1;
-                long_line_files.push(file_name);
-            }
+            totals.scan_file(file_name, &content, self.max_line_length);
         }
 
-        let duration_ms = start.elapsed().as_millis() as u64;
-
-        // Determine status based on line length compliance
-        let status = if long_lines == 0 {
+        let status = if totals.long_lines == 0 {
             crate::schema::CollectorStatus::Pass
         } else {
             crate::schema::CollectorStatus::Fail
         };
 
         let details = serde_json::json!({
-            "totalLines": total_lines,
-            "codeLines": code_lines,
-            "commentLines": comment_lines,
-            "blankLines": blank_lines,
-            "longLines": long_lines,
-            "maxLineLengthFound": max_line_len_found,
+            "totalLines": totals.total_lines,
+            "codeLines": totals.code_lines,
+            "commentLines": totals.comment_lines,
+            "blankLines": totals.blank_lines,
+            "longLines": totals.long_lines,
+            "maxLineLengthFound": totals.max_line_len_found,
             "maxLineLengthAllowed": self.max_line_length,
-            "files": files,
-            "filesWithLongLines": files_with_long_lines,
-            "longLineFiles": long_line_files,
-            "longLineDetails": long_line_details,
+            "files": totals.files,
+            "filesWithLongLines": totals.files_with_long_lines,
+            "longLineFiles": totals.long_line_files,
+            "longLineDetails": totals.long_line_details,
             "longLineDetailsOmitted": 0,
         });
 
         Ok(CollectorOutput {
             status,
-            duration_ms,
+            duration_ms: start.elapsed().as_millis() as u64,
             stdout: serde_json::to_string(&details).unwrap_or_default(),
             stderr: String::new(),
         })
@@ -331,5 +334,19 @@ mod tests {
         assert_eq!(first["line"].as_u64().unwrap(), 2);
         assert!(first["length"].as_u64().unwrap() > 20);
         assert_eq!(first["threshold"].as_u64().unwrap(), 20);
+    }
+
+    #[test]
+    fn test_loc_counts_unicode_characters_not_bytes() {
+        // 52 box-drawing chars (3 bytes each in UTF-8) + wrapper = 69 chars, 173 bytes.
+        let line = format!("println!(\"{}\");", "─".repeat(52));
+        assert_eq!(line.chars().count(), 65);
+        assert!(line.len() > 120);
+
+        let output = run_on_content(&line);
+        let details = parse_details(&output);
+        assert_eq!(details["longLines"].as_u64().unwrap(), 0);
+        assert_eq!(details["maxLineLengthFound"].as_u64().unwrap(), 65);
+        assert_eq!(output.status, crate::schema::CollectorStatus::Pass);
     }
 }

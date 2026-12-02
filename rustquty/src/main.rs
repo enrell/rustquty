@@ -5,21 +5,21 @@ mod diagnostics;
 
 use anyhow::{Context as _, Result, bail};
 use clap::{Parser, Subcommand};
+use rustquty_core::gate::GateConfig;
 use rustquty_core::source::discover_rust_sources;
 use rustquty_core::{
     BaselineWriter, Gate,
-    config::{ComplexityConfig, Config, ConfigScan, SizeConfig},
+    config::{ComplexityConfig, Config, ConfigGate, ConfigScan, LocConfig, SizeConfig},
     context::{CollectorName, Context, Profile},
-    schema::{CollectorStatus, GateResult, MetricsSummary, QualityReport},
+    schema::{Baseline, CollectorStatus, GateResult, MetricsSummary, QualityReport},
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 const DEFAULT_MAX_DIAGNOSTICS: usize = 20;
 
 /// Detect Rust edition from Cargo.toml
-fn detect_rust_edition(workspace_root: &PathBuf) -> String {
-    // First try workspace Cargo.toml
+fn detect_rust_edition(workspace_root: &Path) -> String {
     let cargo_toml = workspace_root.join("Cargo.toml");
     if let Ok(content) = std::fs::read_to_string(&cargo_toml)
         && let Some(edition) = parse_edition_from_content(&content)
@@ -27,7 +27,6 @@ fn detect_rust_edition(workspace_root: &PathBuf) -> String {
         return edition;
     }
 
-    // Try looking for member crate Cargo.toml (rustquty/Cargo.toml or rustquty-core/Cargo.toml)
     if let Ok(entries) = std::fs::read_dir(workspace_root) {
         for entry in entries.flatten() {
             let path = entry.path();
@@ -48,29 +47,22 @@ fn detect_rust_edition(workspace_root: &PathBuf) -> String {
 }
 
 fn parse_edition_from_content(content: &str) -> Option<String> {
-    let mut in_package_section = false;
-    let mut in_workspace_package = false;
+    let mut in_relevant_section = false;
 
     for line in content.lines() {
         let trimmed = line.trim();
-
-        // Track which section we're in
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
             let section = &trimmed[1..trimmed.len() - 1];
-            in_package_section = section == "package";
-            in_workspace_package = section == "workspace.package";
+            in_relevant_section = section == "package" || section == "workspace.package";
         }
 
-        // Look for edition in [package] or [workspace.package] section
-        let in_relevant_section = in_package_section || in_workspace_package;
         if in_relevant_section
             && trimmed.starts_with("edition")
-            && trimmed.contains('=')
-            && let Some(eq_pos) = trimmed.find('=')
+            && let Some((_, value)) = trimmed.split_once('=')
         {
-            let value = trimmed[eq_pos + 1..].trim();
-            let edition =
-                value.trim_matches(|c| c == ',' || c == '"' || c == ' ' || c == '\n' || c == '\r');
+            let edition = value
+                .trim()
+                .trim_matches(|c| matches!(c, ',' | '"' | ' ' | '\n' | '\r'));
             if !edition.is_empty() {
                 return Some(edition.to_string());
             }
@@ -88,13 +80,13 @@ struct Cli {
     #[arg(long, global = true)]
     project_dir: Option<PathBuf>,
 
-    /// Directory for quality JSON output (default: <project-dir>/quality)
+    /// Directory for quality JSON output (default: `<project-dir>/quality`)
     #[arg(long, global = true)]
     output_dir: Option<PathBuf>,
 
     /// Quality scan profile: fast (fmt+clippy), full (all except mutants), deep (all)
-    #[arg(long, global = true, default_value = "full")]
-    profile: String,
+    #[arg(long, global = true)]
+    profile: Option<String>,
 
     /// Output JSON to stdout instead of human-readable format
     #[arg(long, global = true)]
@@ -148,6 +140,20 @@ enum Commands {
     Doctor,
 }
 
+struct EffectiveConfig {
+    size: Option<SizeConfig>,
+    complexity: Option<ComplexityConfig>,
+    loc: Option<LocConfig>,
+    gate: Option<GateConfig>,
+}
+
+struct RunOptions {
+    output_dir: PathBuf,
+    json: bool,
+    verbose: bool,
+    max_diagnostics: usize,
+}
+
 fn main() -> ExitCode {
     match run() {
         Ok(code) => code,
@@ -164,234 +170,333 @@ fn run() -> Result<ExitCode> {
     let project_dir = cli
         .project_dir
         .map_or_else(|| cwd.clone(), |dir| cwd.join(dir));
-    let config_path = project_dir.join("rustquty.toml");
-    let config = if config_path
-        .try_exists()
-        .with_context(|| format!("cannot access {}", config_path.display()))?
-    {
-        Config::load(&config_path)
-            .with_context(|| format!("failed to load {}", config_path.display()))?
-    } else {
-        Config::default()
-    };
+    let config = load_project_config(&project_dir)?;
     let output_dir = cli.output_dir.map_or_else(
         || project_dir.join(config.output.dir.as_deref().unwrap_or("quality")),
         |dir| cwd.join(dir),
     );
     let mut ctx = Context::new(project_dir).with_output_dir(output_dir.clone());
-    let max_diagnostics = cli
-        .max_diagnostics
-        .or(config.output.max_diagnostics)
-        .unwrap_or(DEFAULT_MAX_DIAGNOSTICS);
 
     if cli.list_files {
-        if cli.command.is_some() {
-            bail!("--list-files must be used without a subcommand");
-        }
-        let sources = discover_rust_sources(&ctx, &config.scan)?;
-        if cli.json {
-            println!("{}", serde_json::to_string_pretty(&sources)?);
-        } else {
-            for path in &sources {
-                println!("{}", path.display());
-            }
-            println!("Discovered Rust source files: {}", sources.len());
-        }
-        return Ok(ExitCode::SUCCESS);
+        return handle_list_files(&ctx, &config.scan, cli.command.is_some(), cli.json);
     }
 
-    ctx.profile = cli
-        .profile
-        .parse()
-        .unwrap_or_else(|_| config.profile.default.parse().unwrap_or_default());
+    ctx.profile = resolve_profile(cli.profile.as_deref(), &config.profile.default)?;
+    apply_disabled_collectors(&mut ctx, &config, &cli.disable_collector);
 
-    // Extract size config from TOML if present, falling back to [gate.defaults].
-    let defaults = config.gate.defaults.as_ref();
-    let size_config = config.gate.size.or_else(|| {
-        defaults.map(|d| rustquty_core::config::SizeConfig {
-            max_lines_per_file: d.max_lines_per_file,
-            max_code_lines_per_file: d.max_code_lines_per_file,
-            max_lines_per_function: d.max_lines_per_function,
-            max_parameters_per_function: d.max_parameters_per_function,
-        })
-    });
-    let complexity_config = config.gate.complexity.or_else(|| {
-        defaults.map(|d| rustquty_core::config::ComplexityConfig {
-            max_cyclomatic_per_function: d.max_cyclomatic_per_function,
-            max_nesting_depth: d.max_nesting_depth,
-        })
-    });
-    let loc_config = config.gate.loc.or_else(|| {
-        defaults.map(|d| rustquty_core::config::LocConfig {
-            max_line_length: d.max_line_length,
-        })
-    });
+    let effective = resolve_gate_configs(&config.gate);
+    let opts = RunOptions {
+        output_dir,
+        json: cli.json,
+        verbose: cli.verbose,
+        max_diagnostics: cli
+            .max_diagnostics
+            .or(config.output.max_diagnostics)
+            .unwrap_or(DEFAULT_MAX_DIAGNOSTICS),
+    };
 
-    // Build GateConfig from [gate.defaults] in TOML (absolute thresholds).
-    let gate_config = defaults.map(|d| rustquty_core::gate::GateConfig {
-        max_cyclomatic_per_function: d.max_cyclomatic_per_function,
-        max_nesting_depth: d.max_nesting_depth,
-        max_lines_per_function: d.max_lines_per_function,
-        max_lines_per_file: d.max_lines_per_file,
-        max_code_lines_per_file: d.max_code_lines_per_file,
-        max_parameters_per_function: d.max_parameters_per_function,
-        min_coverage_percent: d.min_coverage_percent,
-        max_duplicate_lines: d.max_duplicate_lines,
-        max_clippy_warnings: d.max_clippy_warnings,
-        max_line_length: d.max_line_length,
-    });
+    dispatch_command(
+        cli.command.unwrap_or(Commands::Qa),
+        &ctx,
+        &config.scan,
+        effective,
+        &opts,
+    )
+}
 
-    // Apply --disable-collector flags
-    for name in &cli.disable_collector {
+fn load_project_config(project_dir: &Path) -> Result<Config> {
+    let config_path = project_dir.join("rustquty.toml");
+    if config_path
+        .try_exists()
+        .with_context(|| format!("cannot access {}", config_path.display()))?
+    {
+        Config::load(&config_path)
+            .with_context(|| format!("failed to load {}", config_path.display()))
+    } else {
+        Ok(Config::default())
+    }
+}
+
+fn resolve_profile(cli_profile: Option<&str>, config_default: &str) -> Result<Profile> {
+    let raw = cli_profile.unwrap_or(config_default);
+    raw.parse()
+        .map_err(|msg| anyhow::anyhow!("{msg} (expected: fast, full, or deep)"))
+}
+
+fn apply_disabled_collectors(ctx: &mut Context, config: &Config, cli_disabled: &[String]) {
+    for name in config.collectors.disabled_collectors() {
+        if !ctx.is_collector_disabled(name) {
+            ctx.disable_collector(name);
+        }
+    }
+    for name in cli_disabled {
         match name.parse::<CollectorName>() {
-            Ok(cn) => ctx.disable_collector(cn),
-            Err(_) => eprintln!("warning: unknown collector '{}', ignoring", name),
+            Ok(cn) if !ctx.is_collector_disabled(cn) => ctx.disable_collector(cn),
+            Ok(_) => {}
+            Err(_) => eprintln!("warning: unknown collector '{name}', ignoring"),
         }
     }
+}
 
-    // Default to Qa if no subcommand given
-    let cmd = cli.command.unwrap_or(Commands::Qa);
+fn resolve_gate_configs(gate: &ConfigGate) -> EffectiveConfig {
+    let d = gate.defaults.as_ref();
+    let s = gate.size.as_ref();
+    let c = gate.complexity.as_ref();
+    let l = gate.loc.as_ref();
 
-    match cmd {
-        Commands::Init => {
-            std::fs::create_dir_all(&output_dir)?;
-            let baseline_path = output_dir.join("baseline.json");
-            if baseline_path.exists() {
-                println!(
-                    "baseline.json already exists at {}",
-                    baseline_path.display()
-                );
-            } else {
-                println!("Creating baseline at {}", baseline_path.display());
-            }
-        }
+    let size = SizeConfig {
+        max_lines_per_file: s
+            .and_then(|x| x.max_lines_per_file)
+            .or_else(|| d.and_then(|x| x.max_lines_per_file)),
+        max_code_lines_per_file: s
+            .and_then(|x| x.max_code_lines_per_file)
+            .or_else(|| d.and_then(|x| x.max_code_lines_per_file)),
+        max_lines_per_function: s
+            .and_then(|x| x.max_lines_per_function)
+            .or_else(|| d.and_then(|x| x.max_lines_per_function)),
+        max_parameters_per_function: s
+            .and_then(|x| x.max_parameters_per_function)
+            .or_else(|| d.and_then(|x| x.max_parameters_per_function)),
+    };
+    let complexity = ComplexityConfig {
+        max_cyclomatic_per_function: c
+            .and_then(|x| x.max_cyclomatic_per_function)
+            .or_else(|| d.and_then(|x| x.max_cyclomatic_per_function)),
+        max_nesting_depth: c
+            .and_then(|x| x.max_nesting_depth)
+            .or_else(|| d.and_then(|x| x.max_nesting_depth)),
+    };
+    let loc = LocConfig {
+        max_line_length: l
+            .and_then(|x| x.max_line_length)
+            .or_else(|| d.and_then(|x| x.max_line_length)),
+    };
+    let min_coverage_percent = gate
+        .coverage
+        .as_ref()
+        .and_then(|x| x.min_line_percent)
+        .or_else(|| d.and_then(|x| x.min_coverage_percent));
 
-        Commands::Collect => {
-            let summary = run_collectors(
-                &ctx,
-                &config.scan,
-                size_config,
-                complexity_config,
-                loc_config,
-            )?;
-            let json = serde_json::to_string_pretty(&summary)?;
-            let path = output_dir.join("metricsSummary.json");
-            std::fs::create_dir_all(&output_dir)?;
-            std::fs::write(&path, &json)?;
-            if cli.json {
-                println!("{}", json);
-            } else {
-                print_human_summary(&summary);
-                if cli.verbose {
-                    diagnostics::print(&summary, max_diagnostics, &path);
-                }
-            }
-        }
+    let gate_cfg = GateConfig {
+        max_cyclomatic_per_function: complexity.max_cyclomatic_per_function,
+        max_nesting_depth: complexity.max_nesting_depth,
+        max_lines_per_function: size.max_lines_per_function,
+        max_lines_per_file: size.max_lines_per_file,
+        max_code_lines_per_file: size.max_code_lines_per_file,
+        max_parameters_per_function: size.max_parameters_per_function,
+        min_coverage_percent,
+        max_duplicate_lines: d.and_then(|x| x.max_duplicate_lines),
+        max_clippy_warnings: d.and_then(|x| x.max_clippy_warnings),
+        max_line_length: loc.max_line_length,
+    };
 
-        Commands::Gate => {
-            let summary_path = output_dir.join("metricsSummary.json");
-            let baseline_path = output_dir.join("baseline.json");
+    let has_gate = gate_cfg.max_cyclomatic_per_function.is_some()
+        || gate_cfg.max_nesting_depth.is_some()
+        || gate_cfg.max_lines_per_function.is_some()
+        || gate_cfg.max_lines_per_file.is_some()
+        || gate_cfg.max_code_lines_per_file.is_some()
+        || gate_cfg.max_parameters_per_function.is_some()
+        || gate_cfg.min_coverage_percent.is_some()
+        || gate_cfg.max_duplicate_lines.is_some()
+        || gate_cfg.max_clippy_warnings.is_some()
+        || gate_cfg.max_line_length.is_some();
 
-            let summary: MetricsSummary =
-                serde_json::from_str(&std::fs::read_to_string(&summary_path)?)?;
-            let baseline: rustquty_core::schema::Baseline =
-                serde_json::from_str(&std::fs::read_to_string(&baseline_path)?)?;
-
-            let report = Gate::run_with_config(&summary, &baseline, gate_config.as_ref());
-            let json = serde_json::to_string_pretty(&report)?;
-            let path = output_dir.join("qualityReport.json");
-            std::fs::write(&path, &json)?;
-
-            if cli.json {
-                println!("{}", json);
-            } else {
-                print_human_report(&report);
-                if cli.verbose {
-                    diagnostics::print(&summary, max_diagnostics, &summary_path);
-                }
-            }
-
-            if matches!(report.gate_result, GateResult::Fail) {
-                return Ok(ExitCode::FAILURE);
-            }
-        }
-
-        Commands::Qa => {
-            let summary = run_collectors(
-                &ctx,
-                &config.scan,
-                size_config,
-                complexity_config,
-                loc_config,
-            )?;
-            let json = serde_json::to_string_pretty(&summary)?;
-            let path = output_dir.join("metricsSummary.json");
-            std::fs::create_dir_all(&output_dir)?;
-            std::fs::write(&path, &json)?;
-
-            let baseline_path = output_dir.join("baseline.json");
-            if !baseline_path.exists() {
-                BaselineWriter::init(&summary, &baseline_path, false)?;
-            }
-            let baseline: rustquty_core::schema::Baseline =
-                serde_json::from_str(&std::fs::read_to_string(&baseline_path)?)?;
-
-            let report = Gate::run_with_config(&summary, &baseline, gate_config.as_ref());
-            let report_json = serde_json::to_string_pretty(&report)?;
-            std::fs::write(output_dir.join("qualityReport.json"), &report_json)?;
-
-            if cli.json {
-                println!("{}", report_json);
-            } else {
-                print_human_report(&report);
-                if cli.verbose {
-                    diagnostics::print(&summary, max_diagnostics, &path);
-                }
-            }
-
-            if matches!(report.gate_result, GateResult::Fail) {
-                return Ok(ExitCode::FAILURE);
-            }
-        }
-
-        Commands::InitBaseline { force } => {
-            let summary_path = output_dir.join("metricsSummary.json");
-            let summary: MetricsSummary =
-                serde_json::from_str(&std::fs::read_to_string(&summary_path)?)?;
-            let baseline_path = output_dir.join("baseline.json");
-            BaselineWriter::init(&summary, &baseline_path, force)?;
-            println!("Baseline written to {}", baseline_path.display());
-        }
-
-        Commands::UpdateBaseline => {
-            let summary_path = output_dir.join("metricsSummary.json");
-            let summary: MetricsSummary =
-                serde_json::from_str(&std::fs::read_to_string(&summary_path)?)?;
-            let baseline_path = output_dir.join("baseline.json");
-            BaselineWriter::update(&summary, &baseline_path)?;
-            println!("Baseline updated at {}", baseline_path.display());
-        }
-
-        Commands::Doctor => {
-            let all = collectors::all_collectors(None, None, None);
-            println!(
-                "rustquty {} — collector availability\n",
-                env!("CARGO_PKG_VERSION")
-            );
-            for col in all {
-                let available = col.is_available();
-                let mark = if available { "✓" } else { "✗" };
-                println!(
-                    "  {} {:<12} {}",
-                    mark,
-                    col.name(),
-                    if available { "available" } else { "not found" }
-                );
-            }
-        }
+    EffectiveConfig {
+        size: (size != SizeConfig::default()).then_some(size),
+        complexity: (complexity != ComplexityConfig::default()).then_some(complexity),
+        loc: (loc != LocConfig::default()).then_some(loc),
+        gate: has_gate.then_some(gate_cfg),
     }
+}
 
+fn handle_list_files(
+    ctx: &Context,
+    scan: &ConfigScan,
+    has_subcommand: bool,
+    as_json: bool,
+) -> Result<ExitCode> {
+    if has_subcommand {
+        bail!("--list-files must be used without a subcommand");
+    }
+    let sources = discover_rust_sources(ctx, scan)?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&sources)?);
+    } else {
+        for path in &sources {
+            println!("{}", path.display());
+        }
+        println!("Discovered Rust source files: {}", sources.len());
+    }
     Ok(ExitCode::SUCCESS)
+}
+
+fn dispatch_command(
+    cmd: Commands,
+    ctx: &Context,
+    scan: &ConfigScan,
+    effective: EffectiveConfig,
+    opts: &RunOptions,
+) -> Result<ExitCode> {
+    match cmd {
+        Commands::Init => handle_init(&opts.output_dir),
+        Commands::Collect => handle_collect(ctx, scan, effective, opts),
+        Commands::Gate => handle_gate(effective.gate.as_ref(), opts),
+        Commands::Qa => handle_qa(ctx, scan, effective, opts),
+        Commands::InitBaseline { force } => handle_init_baseline(&opts.output_dir, force),
+        Commands::UpdateBaseline => handle_update_baseline(&opts.output_dir),
+        Commands::Doctor => handle_doctor(),
+    }
+}
+
+fn handle_init(output_dir: &Path) -> Result<ExitCode> {
+    std::fs::create_dir_all(output_dir)?;
+    let baseline_path = output_dir.join("baseline.json");
+    if baseline_path.exists() {
+        println!(
+            "baseline.json already exists at {}",
+            baseline_path.display()
+        );
+    } else {
+        BaselineWriter::init_skeleton(&baseline_path, false)?;
+        println!("Created baseline at {}", baseline_path.display());
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn handle_collect(
+    ctx: &Context,
+    scan: &ConfigScan,
+    effective: EffectiveConfig,
+    opts: &RunOptions,
+) -> Result<ExitCode> {
+    let summary = run_collectors(
+        ctx,
+        scan,
+        effective.size,
+        effective.complexity,
+        effective.loc,
+    )?;
+    let json = serde_json::to_string_pretty(&summary)?;
+    let path = opts.output_dir.join("metricsSummary.json");
+    std::fs::create_dir_all(&opts.output_dir)?;
+    std::fs::write(&path, format!("{json}\n"))?;
+    if opts.json {
+        println!("{json}");
+    } else {
+        print_human_summary(&summary);
+        if opts.verbose {
+            diagnostics::print(&summary, opts.max_diagnostics, &path);
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn handle_gate(gate_config: Option<&GateConfig>, opts: &RunOptions) -> Result<ExitCode> {
+    let summary_path = opts.output_dir.join("metricsSummary.json");
+    let baseline_path = opts.output_dir.join("baseline.json");
+    let summary: MetricsSummary = serde_json::from_str(&std::fs::read_to_string(&summary_path)?)?;
+    let baseline: Baseline = serde_json::from_str(&std::fs::read_to_string(&baseline_path)?)?;
+
+    let report = Gate::run_with_config(&summary, &baseline, gate_config);
+    let report_json = serde_json::to_string_pretty(&report)?;
+    std::fs::write(
+        opts.output_dir.join("qualityReport.json"),
+        format!("{report_json}\n"),
+    )?;
+    emit_report(&report, &report_json, &summary, &summary_path, opts);
+    Ok(gate_exit_code(&report))
+}
+
+fn handle_qa(
+    ctx: &Context,
+    scan: &ConfigScan,
+    effective: EffectiveConfig,
+    opts: &RunOptions,
+) -> Result<ExitCode> {
+    let summary = run_collectors(
+        ctx,
+        scan,
+        effective.size,
+        effective.complexity,
+        effective.loc,
+    )?;
+    let json = serde_json::to_string_pretty(&summary)?;
+    let summary_path = opts.output_dir.join("metricsSummary.json");
+    std::fs::create_dir_all(&opts.output_dir)?;
+    std::fs::write(&summary_path, format!("{json}\n"))?;
+
+    let baseline_path = opts.output_dir.join("baseline.json");
+    if !baseline_path.exists() {
+        BaselineWriter::init(&summary, &baseline_path, false)?;
+    }
+    let baseline: Baseline = serde_json::from_str(&std::fs::read_to_string(&baseline_path)?)?;
+
+    let report = Gate::run_with_config(&summary, &baseline, effective.gate.as_ref());
+    let report_json = serde_json::to_string_pretty(&report)?;
+    std::fs::write(
+        opts.output_dir.join("qualityReport.json"),
+        format!("{report_json}\n"),
+    )?;
+    emit_report(&report, &report_json, &summary, &summary_path, opts);
+    Ok(gate_exit_code(&report))
+}
+
+fn handle_init_baseline(output_dir: &Path, force: bool) -> Result<ExitCode> {
+    let summary_path = output_dir.join("metricsSummary.json");
+    let summary: MetricsSummary = serde_json::from_str(&std::fs::read_to_string(&summary_path)?)?;
+    let baseline_path = output_dir.join("baseline.json");
+    BaselineWriter::init(&summary, &baseline_path, force)?;
+    println!("Baseline written to {}", baseline_path.display());
+    Ok(ExitCode::SUCCESS)
+}
+
+fn handle_update_baseline(output_dir: &Path) -> Result<ExitCode> {
+    let summary_path = output_dir.join("metricsSummary.json");
+    let summary: MetricsSummary = serde_json::from_str(&std::fs::read_to_string(&summary_path)?)?;
+    let baseline_path = output_dir.join("baseline.json");
+    BaselineWriter::update(&summary, &baseline_path)?;
+    println!("Baseline updated at {}", baseline_path.display());
+    Ok(ExitCode::SUCCESS)
+}
+
+fn handle_doctor() -> Result<ExitCode> {
+    let all = collectors::all_collectors(None, None, None);
+    println!(
+        "rustquty {} — collector availability\n",
+        env!("CARGO_PKG_VERSION")
+    );
+    for col in all {
+        let available = col.is_available();
+        let mark = if available { "✓" } else { "✗" };
+        let label = if available { "available" } else { "not found" };
+        println!("  {mark} {:<12} {label}", col.name());
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn emit_report(
+    report: &QualityReport,
+    report_json: &str,
+    summary: &MetricsSummary,
+    summary_path: &Path,
+    opts: &RunOptions,
+) {
+    if opts.json {
+        println!("{report_json}");
+    } else {
+        print_human_report(report);
+        if opts.verbose {
+            diagnostics::print(summary, opts.max_diagnostics, summary_path);
+        }
+    }
+}
+
+fn gate_exit_code(report: &QualityReport) -> ExitCode {
+    if matches!(report.gate_result, GateResult::Fail) {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
 }
 
 fn run_collectors(
@@ -399,13 +504,10 @@ fn run_collectors(
     scan: &ConfigScan,
     size_config: Option<SizeConfig>,
     complexity_config: Option<ComplexityConfig>,
-    loc_config: Option<rustquty_core::config::LocConfig>,
+    loc_config: Option<LocConfig>,
 ) -> Result<MetricsSummary> {
-    let all: Vec<Box<dyn rustquty_core::collector::Collector>> =
-        collectors::all_collectors(size_config, complexity_config, loc_config);
-
-    // Apply profile filtering
-    let enabled: Vec<Box<dyn rustquty_core::collector::Collector>> = all
+    let all = collectors::all_collectors(size_config, complexity_config, loc_config);
+    let enabled: Vec<_> = all
         .into_iter()
         .filter(|col| is_collector_enabled(ctx, col.name()))
         .collect();
@@ -430,27 +532,16 @@ fn run_collectors(
 }
 
 fn is_collector_enabled(ctx: &Context, name: &str) -> bool {
-    // Check if explicitly disabled via CLI flag
     if let Ok(cn) = name.parse::<CollectorName>()
         && ctx.is_collector_disabled(cn)
     {
         return false;
     }
 
-    // Apply profile filtering
     match ctx.profile {
-        Profile::Fast => {
-            // Fast = fmt + clippy only
-            name == "fmt" || name == "clippy"
-        }
-        Profile::Full => {
-            // Full = all except mutants
-            name != "mutants"
-        }
-        Profile::Deep => {
-            // Deep = all collectors
-            true
-        }
+        Profile::Fast => name == "fmt" || name == "clippy",
+        Profile::Full => name != "mutants",
+        Profile::Deep => true,
     }
 }
 
@@ -459,46 +550,44 @@ fn print_human_summary(summary: &MetricsSummary) {
     println!("project: {}", summary.project.name);
     println!("collectors:");
     let c = &summary.collectors;
-    print!("  fmt        ");
-    print_status(&c.fmt.status, "");
-    print!("  clippy     ");
-    print_status(
+    print_row("fmt", &c.fmt.status, "");
+    print_row(
+        "clippy",
         &c.clippy.status,
         &format!("({} warnings)", c.clippy.warning_count),
     );
-    print!("  tests      ");
-    print_status(
+    print_row(
+        "tests",
         &c.tests.status,
         &format!(
             "({} passed, {} failed, {} ignored)",
             c.tests.passed, c.tests.failed, c.tests.ignored
         ),
     );
-    print!("  coverage   ");
-    print_status(
+    print_row(
+        "coverage",
         &c.coverage.status,
         &format!("({:.1}%)", c.coverage.line_percent),
     );
-    print!("  deny       ");
-    print_status(
+    print_row(
+        "deny",
         &c.deny.status,
         &format!(
             "({} banned, {} license violations)",
             c.deny.banned_count, c.deny.license_violations
         ),
     );
-    print!("  audit      ");
-    print_status(
+    print_row(
+        "audit",
         &c.audit.status,
         &format!(
             "({} vulns, {} critical)",
             c.audit.vulnerability_count, c.audit.critical_count
         ),
     );
-    print!("  hack       ");
-    print_status(&c.hack.status, "");
-    print!("  mutants    ");
-    print_status(
+    print_row("hack", &c.hack.status, "");
+    print_row(
+        "mutants",
         &c.mutants.status,
         &format!(
             "({:.1}% score, {} caught, {} missed)",
@@ -507,35 +596,44 @@ fn print_human_summary(summary: &MetricsSummary) {
             c.mutants.missed
         ),
     );
-    print!("  duplicates ");
-    print_status(
+    print_native_rows(c);
+}
+
+fn print_native_rows(c: &rustquty_core::schema::CollectorsSummary) {
+    print_row(
+        "duplicates",
         &c.duplicates.status,
         &format!(
             "({} total, {} dup)",
             c.duplicates.total_lines, c.duplicates.duplicate_lines
         ),
     );
-    print!("  loc        ");
-    print_status(
+    print_row(
+        "loc",
         &c.loc.status,
         &format!("({} lines, {} files)", c.loc.total_lines, c.loc.files),
     );
-    print!("  size       ");
-    print_status(
+    print_row(
+        "size",
         &c.size.status,
         &format!(
             "({} files, {} max lines)",
             c.size.files, c.size.max_lines_per_file
         ),
     );
-    print!("  complexity ");
-    print_status(
+    print_row(
+        "complexity",
         &c.complexity.status,
         &format!(
             "({} funcs, {} max cc)",
             c.complexity.functions, c.complexity.max_cyclomatic_complexity
         ),
     );
+}
+
+fn print_row(name: &str, status: &CollectorStatus, detail: &str) {
+    print!("  {name:<10} ");
+    print_status(status, detail);
 }
 
 fn print_human_report(report: &QualityReport) {
@@ -576,8 +674,8 @@ fn print_status(status: &CollectorStatus, detail: &str) {
         CollectorStatus::Error => "⚠ error",
     };
     if detail.is_empty() {
-        println!("{}", mark);
+        println!("{mark}");
     } else {
-        println!("{}      {}", mark, detail);
+        println!("{mark}      {detail}");
     }
 }

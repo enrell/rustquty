@@ -200,16 +200,10 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - name: Install rustquty
+        run: cargo install rustquty --locked
       - name: Run rustquty
-        uses: ./.github/actions/rustquty
-        with:
-          profile: full
-```
-
-Or use the composite action from this repository:
-
-```yaml
-- uses: rustquty/rustquty/.github/actions/rustquty@main
+        run: rustquty --profile full --verbose qa
 ```
 
 ## Available Collectors

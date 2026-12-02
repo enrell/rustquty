@@ -56,70 +56,65 @@ fn count_code_lines(content: &str) -> u32 {
 
 /// Parse a Rust source file and extract function information using syn.
 fn extract_functions(content: &str, file_path: &Path) -> Vec<FunctionInfo> {
-    use syn::spanned::Spanned;
-    use syn::{Item, parse_file};
-
     let mut functions = Vec::new();
     let file_stem = file_path.to_string_lossy().into_owned();
 
-    // Parse the file using syn.
-    let Ok(syn_file) = parse_file(content) else {
+    let Ok(syn_file) = syn::parse_file(content) else {
         return functions;
     };
 
-    // Process standalone functions (ItemFn).
-    for item in &syn_file.items {
-        if let Item::Fn(item_fn) = item {
-            let name = item_fn.sig.ident.to_string();
-            let span = item_fn.span();
-            let start_loc = span.start();
-            let end_loc = span.end();
+    collect_items_functions(&syn_file.items, &file_stem, &mut functions);
+    functions
+}
 
-            let start_line = start_loc.line as u32;
-            let total_lines = (end_loc.line as u32).saturating_sub(start_line) + 1;
+fn collect_items_functions(items: &[syn::Item], file_stem: &str, out: &mut Vec<FunctionInfo>) {
+    use syn::spanned::Spanned;
 
-            // Count parameters (including self/&self/&mut self).
-            let param_count = item_fn.sig.inputs.len();
-
-            functions.push(FunctionInfo {
-                name,
-                file: file_stem.clone(),
-                start_line,
-                total_lines,
-                param_count,
-            });
-        }
-    }
-
-    // Process impl blocks for methods.
-    for item in &syn_file.items {
-        if let Item::Impl(item_impl) = item {
-            for item_impl_item in &item_impl.items {
-                if let syn::ImplItem::Fn(item_fn) = item_impl_item {
-                    let name = item_fn.sig.ident.to_string();
-                    let span = item_fn.span();
-                    let start_loc = span.start();
-                    let end_loc = span.end();
-
-                    let start_line = start_loc.line as u32;
-                    let total_lines = (end_loc.line as u32).saturating_sub(start_line) + 1;
-
-                    // Count parameters (including self/&self/&mut self).
-                    let param_count = item_fn.sig.inputs.len();
-
-                    functions.push(FunctionInfo {
-                        name,
-                        file: file_stem.clone(),
-                        start_line,
-                        total_lines,
-                        param_count,
-                    });
+    for item in items {
+        match item {
+            syn::Item::Fn(item_fn) => {
+                out.push(make_function_info(&item_fn.sig, file_stem, item_fn.span()));
+            }
+            syn::Item::Impl(item_impl) => {
+                for impl_item in &item_impl.items {
+                    if let syn::ImplItem::Fn(item_fn) = impl_item {
+                        out.push(make_function_info(&item_fn.sig, file_stem, item_fn.span()));
+                    }
                 }
             }
+            syn::Item::Trait(item_trait) => {
+                for trait_item in &item_trait.items {
+                    if let syn::TraitItem::Fn(item_fn) = trait_item
+                        && item_fn.default.is_some()
+                    {
+                        out.push(make_function_info(&item_fn.sig, file_stem, item_fn.span()));
+                    }
+                }
+            }
+            syn::Item::Mod(item_mod) => {
+                if let Some((_, sub_items)) = &item_mod.content {
+                    collect_items_functions(sub_items, file_stem, out);
+                }
+            }
+            _ => {}
         }
     }
+}
 
-    functions
+fn make_function_info(
+    sig: &syn::Signature,
+    file_stem: &str,
+    span: proc_macro2::Span,
+) -> FunctionInfo {
+    let start_line = span.start().line as u32;
+    let total_lines = (span.end().line as u32).saturating_sub(start_line) + 1;
+    FunctionInfo {
+        name: sig.ident.to_string(),
+        file: file_stem.to_string(),
+        start_line,
+        total_lines,
+        param_count: sig.inputs.len(),
+    }
 }
 
 /// A violation detected by the size collector.
@@ -159,117 +154,32 @@ impl SizeCollector {
         sources: &[PathBuf],
     ) -> Result<CollectorOutput, CollectorError> {
         let start = std::time::Instant::now();
-
-        let mut total_files: u32 = 0;
-        let mut max_lines_per_file: u32 = 0;
-        let mut max_code_lines_per_file: u32 = 0;
-        let mut max_lines_per_function: u32 = 0;
-        let mut max_parameters_per_function: u32 = 0;
-
-        let mut all_functions: Vec<FunctionInfo> = Vec::new();
-        let mut violations: Vec<SizeViolation> = Vec::new();
+        let mut total_files = 0u32;
+        let mut max_lines_per_file = 0u32;
+        let mut max_code_lines_per_file = 0u32;
+        let mut max_lines_per_function = 0u32;
+        let mut max_parameters_per_function = 0u32;
+        let mut violations = Vec::new();
 
         for path in sources {
             let content = read_rust_source(ctx, path)?;
             total_files += 1;
             let lines = count_total_lines(&content);
             let code_lines = count_code_lines(&content);
-
-            if lines > max_lines_per_file {
-                max_lines_per_file = lines;
-            }
-            if code_lines > max_code_lines_per_file {
-                max_code_lines_per_file = code_lines;
-            }
+            max_lines_per_file = max_lines_per_file.max(lines);
+            max_code_lines_per_file = max_code_lines_per_file.max(code_lines);
 
             let file_name = path.to_string_lossy().into_owned();
+            self.check_file_violations(&file_name, lines, code_lines, &mut violations);
 
-            // Check file-level violations.
-            if let Some(max) = self.config.max_lines_per_file
-                && lines > max
-            {
-                violations.push(SizeViolation {
-                    rule_id: "size:max-lines-per-file".to_string(),
-                    file: file_name.clone(),
-                    line: 1,
-                    function: None,
-                    message: format!("File has {} lines; maximum allowed is {}", lines, max),
-                    actual: lines,
-                    threshold: max,
-                    severity: "major".to_string(),
-                });
-            }
-            if let Some(max) = self.config.max_code_lines_per_file
-                && code_lines > max
-            {
-                violations.push(SizeViolation {
-                    rule_id: "size:max-code-lines-per-file".to_string(),
-                    file: file_name.clone(),
-                    line: 1,
-                    function: None,
-                    message: format!(
-                        "File has {} code lines; maximum allowed is {}",
-                        code_lines, max
-                    ),
-                    actual: code_lines,
-                    threshold: max,
-                    severity: "major".to_string(),
-                });
-            }
-
-            // Extract and process functions.
-            let functions = extract_functions(&content, path);
-            for func in functions {
-                if func.total_lines > max_lines_per_function {
-                    max_lines_per_function = func.total_lines;
-                }
-                if func.param_count as u32 > max_parameters_per_function {
-                    max_parameters_per_function = func.param_count as u32;
-                }
-
-                // Check function-level violations.
-                if let Some(max) = self.config.max_lines_per_function
-                    && func.total_lines > max
-                {
-                    violations.push(SizeViolation {
-                        rule_id: "size:max-lines-per-function".to_string(),
-                        file: func.file.clone(),
-                        line: func.start_line,
-                        function: Some(func.name.clone()),
-                        message: format!(
-                            "Function `{}` has {} lines; maximum allowed is {}",
-                            func.name, func.total_lines, max
-                        ),
-                        actual: func.total_lines,
-                        threshold: max,
-                        severity: "major".to_string(),
-                    });
-                }
-                if let Some(max) = self.config.max_parameters_per_function
-                    && func.param_count as u32 > max
-                {
-                    violations.push(SizeViolation {
-                        rule_id: "size:max-parameters-per-function".to_string(),
-                        file: func.file.clone(),
-                        line: func.start_line,
-                        function: Some(func.name.clone()),
-                        message: format!(
-                            "Function `{}` has {} parameters; maximum allowed is {}",
-                            func.name, func.param_count, max
-                        ),
-                        actual: func.param_count as u32,
-                        threshold: max,
-                        severity: "major".to_string(),
-                    });
-                }
-
-                all_functions.push(func);
+            for func in extract_functions(&content, path) {
+                max_lines_per_function = max_lines_per_function.max(func.total_lines);
+                max_parameters_per_function =
+                    max_parameters_per_function.max(func.param_count as u32);
+                self.check_function_violations(&func, &mut violations);
             }
         }
 
-        let duration_ms = start.elapsed().as_millis() as u64;
-
-        // Determine overall status.
         let status = if violations.is_empty() {
             crate::schema::CollectorStatus::Pass
         } else {
@@ -287,10 +197,84 @@ impl SizeCollector {
 
         Ok(CollectorOutput {
             status,
-            duration_ms,
+            duration_ms: start.elapsed().as_millis() as u64,
             stdout: serde_json::to_string(&details).unwrap_or_default(),
             stderr: String::new(),
         })
+    }
+
+    fn check_file_violations(
+        &self,
+        file_name: &str,
+        lines: u32,
+        code_lines: u32,
+        violations: &mut Vec<SizeViolation>,
+    ) {
+        if let Some(max) = self.config.max_lines_per_file
+            && lines > max
+        {
+            violations.push(SizeViolation {
+                rule_id: "size:max-lines-per-file".to_string(),
+                file: file_name.to_string(),
+                line: 1,
+                function: None,
+                message: format!("File has {lines} lines; maximum allowed is {max}"),
+                actual: lines,
+                threshold: max,
+                severity: "major".to_string(),
+            });
+        }
+        if let Some(max) = self.config.max_code_lines_per_file
+            && code_lines > max
+        {
+            violations.push(SizeViolation {
+                rule_id: "size:max-code-lines-per-file".to_string(),
+                file: file_name.to_string(),
+                line: 1,
+                function: None,
+                message: format!("File has {code_lines} code lines; maximum allowed is {max}"),
+                actual: code_lines,
+                threshold: max,
+                severity: "major".to_string(),
+            });
+        }
+    }
+
+    fn check_function_violations(&self, func: &FunctionInfo, violations: &mut Vec<SizeViolation>) {
+        if let Some(max) = self.config.max_lines_per_function
+            && func.total_lines > max
+        {
+            violations.push(SizeViolation {
+                rule_id: "size:max-lines-per-function".to_string(),
+                file: func.file.clone(),
+                line: func.start_line,
+                function: Some(func.name.clone()),
+                message: format!(
+                    "Function `{}` has {} lines; maximum allowed is {}",
+                    func.name, func.total_lines, max
+                ),
+                actual: func.total_lines,
+                threshold: max,
+                severity: "major".to_string(),
+            });
+        }
+        if let Some(max) = self.config.max_parameters_per_function
+            && func.param_count as u32 > max
+        {
+            violations.push(SizeViolation {
+                rule_id: "size:max-parameters-per-function".to_string(),
+                file: func.file.clone(),
+                line: func.start_line,
+                function: Some(func.name.clone()),
+                message: format!(
+                    "Function `{}` has {} parameters; maximum allowed is {}",
+                    func.name, func.param_count, max
+                ),
+                actual: func.param_count as u32,
+                threshold: max,
+                severity: "major".to_string(),
+            });
+        }
     }
 }
 
@@ -577,7 +561,10 @@ impl Foo {
         let mut collector = SizeCollector::new();
         collector.config.max_code_lines_per_file = Some(3);
 
-        let content = "// comment line 1\n// comment line 2\nfn main() {\n    let a = 1;\n    let b = 2;\n    let c = 3;\n}";
+        let content = concat!(
+            "// comment line 1\n// comment line 2\n",
+            "fn main() {\n    let a = 1;\n    let b = 2;\n    let c = 3;\n}"
+        );
         let dir = temp_file(content);
         let ctx = Context::new(dir.path().to_path_buf());
         let output = collector.collect(&ctx).unwrap();
@@ -629,7 +616,11 @@ impl Foo {
     #[test]
     fn test_no_config_no_violations() {
         // Without any configuration, the collector should report metrics but not fail.
-        let content = "fn huge_function(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32, g: i32) {\n    1;\n    2;\n    3;\n    4;\n    5;\n    6;\n    7;\n    8;\n    9;\n    10;\n}";
+        let content = concat!(
+            "fn huge_function(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32, g: i32) {\n",
+            "    1;\n    2;\n    3;\n    4;\n    5;\n",
+            "    6;\n    7;\n    8;\n    9;\n    10;\n}"
+        );
         let output = run_on_content(content);
         let details: serde_json::Value = serde_json::from_str(&output.stdout).unwrap();
 

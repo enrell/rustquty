@@ -18,9 +18,7 @@ impl MutantsCollector {
         let json: serde_json::Value = serde_json::from_str(&content)
             .map_err(|e| CollectorError::ParseError(e.to_string()))?;
 
-        let caught = json.get("caught").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-        let missed = json.get("missed").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-
+        let (caught, missed) = extract_counts(&json);
         let total = caught + missed;
         let score = if total > 0 {
             caught as f64 / total as f64
@@ -30,6 +28,27 @@ impl MutantsCollector {
 
         Ok((score, caught, missed))
     }
+}
+
+fn extract_counts(json: &serde_json::Value) -> (u32, u32) {
+    if json.get("caught").is_some() || json.get("missed").is_some() {
+        let caught = json.get("caught").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        let missed = json.get("missed").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        return (caught, missed);
+    }
+
+    let mut caught = 0u32;
+    let mut missed = 0u32;
+    if let Some(outcomes) = json.get("outcomes").and_then(|v| v.as_array()) {
+        for outcome in outcomes {
+            match outcome.get("summary").and_then(|v| v.as_str()) {
+                Some("CaughtMutant") => caught += 1,
+                Some("MissedMutant") => missed += 1,
+                _ => {}
+            }
+        }
+    }
+    (caught, missed)
 }
 
 impl Collector for MutantsCollector {
@@ -60,7 +79,6 @@ impl Collector for MutantsCollector {
             .map_err(|e| CollectorError::IoError(e.to_string()))?;
 
         let duration_ms = start.elapsed().as_millis() as u64;
-        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
 
         let outcomes_path = output_path.join("outcomes.json");
@@ -76,17 +94,18 @@ impl Collector for MutantsCollector {
             crate::schema::CollectorStatus::Fail
         };
 
-        let mut result = CollectorOutput {
+        let details = serde_json::json!({
+            "mutationScore": mutation_score,
+            "caught": caught,
+            "missed": missed,
+        });
+
+        Ok(CollectorOutput {
             status,
             duration_ms,
-            stdout,
+            stdout: serde_json::to_string(&details).unwrap_or_default(),
             stderr,
-        };
-        result.stdout = format!(
-            "mutation_score={:.3} caught={} missed={}",
-            mutation_score, caught, missed
-        );
-        Ok(result)
+        })
     }
 }
 
@@ -101,7 +120,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_parse_outcomes() {
+    fn test_parse_outcomes_flat() {
         let collector = MutantsCollector::new();
         let td = tempfile::TempDir::new().unwrap();
         let path = td.path().join("outcomes.json");
@@ -110,5 +129,24 @@ mod tests {
         assert!((score - 0.8).abs() < f64::EPSILON);
         assert_eq!(caught, 80);
         assert_eq!(missed, 20);
+    }
+
+    #[test]
+    fn test_parse_outcomes_array_format() {
+        let collector = MutantsCollector::new();
+        let td = tempfile::TempDir::new().unwrap();
+        let path = td.path().join("outcomes.json");
+        std::fs::write(
+            &path,
+            concat!(
+                r#"{"outcomes":[{"summary":"CaughtMutant"},{"summary":"CaughtMutant"},"#,
+                r#"{"summary":"MissedMutant"},{"summary":"Unviable"}]}"#
+            ),
+        )
+        .unwrap();
+        let (score, caught, missed) = collector.parse_outcomes(&path).unwrap();
+        assert!((score - (2.0 / 3.0)).abs() < 1e-6);
+        assert_eq!(caught, 2);
+        assert_eq!(missed, 1);
     }
 }

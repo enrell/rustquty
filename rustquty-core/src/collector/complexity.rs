@@ -75,12 +75,18 @@ impl<'ast> Visit<'ast> for ComplexityWalker {
 
     fn visit_expr_match(&mut self, e: &'ast syn::ExprMatch) {
         self.cyclomatic_complexity += 1; // 1 for the match itself
-        // Each arm adds +1 complexity
+        self.enter_nesting();
+        self.visit_expr(&e.expr);
+        // Each arm adds +1 complexity; guards add decision complexity via visit_expr
         for arm in &e.arms {
             self.cyclomatic_complexity += 1;
-            // Visit arm body
+            if let Some((_, guard)) = &arm.guard {
+                self.cyclomatic_complexity += 1;
+                self.visit_expr(guard);
+            }
             self.visit_expr(&arm.body);
         }
+        self.exit_nesting();
     }
 
     fn visit_expr_for_loop(&mut self, e: &'ast syn::ExprForLoop) {
@@ -118,8 +124,7 @@ impl<'ast> Visit<'ast> for ComplexityWalker {
                 self.visit_expr(&bin.left);
                 self.visit_expr(&bin.right);
                 // && and || add +1 each
-                let op_str = quote::quote!(#bin.op).to_string();
-                if op_str == "&&" || op_str == "||" {
+                if matches!(bin.op, syn::BinOp::And(_) | syn::BinOp::Or(_)) {
                     self.cyclomatic_complexity += 1;
                 }
             }
@@ -139,8 +144,6 @@ impl<'ast> Visit<'ast> for ComplexityWalker {
 
 /// Parse a Rust source file and extract complexity metrics per function.
 fn extract_complexity(content: &str, file_path: &Path) -> Vec<FunctionComplexity> {
-    use syn::spanned::Spanned;
-
     let mut functions = Vec::new();
     let file_stem = file_path.to_string_lossy().into_owned();
 
@@ -148,53 +151,80 @@ fn extract_complexity(content: &str, file_path: &Path) -> Vec<FunctionComplexity
         return functions;
     };
 
-    for item in &syn_file.items {
-        if let syn::Item::Fn(item_fn) = item {
-            let name = item_fn.sig.ident.to_string();
-            let span = item_fn.span();
-            let start_line = span.start().line as u32;
+    collect_items_complexity(&syn_file.items, &file_stem, &mut functions);
+    functions
+}
 
-            let mut walker = ComplexityWalker::new();
-            for stmt in &item_fn.block.stmts {
-                walker.visit_stmt(stmt);
+fn collect_items_complexity(
+    items: &[syn::Item],
+    file_stem: &str,
+    out: &mut Vec<FunctionComplexity>,
+) {
+    use syn::spanned::Spanned;
+
+    for item in items {
+        match item {
+            syn::Item::Fn(item_fn) => {
+                out.push(analyze_fn_block(
+                    item_fn.sig.ident.to_string(),
+                    file_stem,
+                    item_fn.span().start().line as u32,
+                    &item_fn.block,
+                ));
             }
-
-            functions.push(FunctionComplexity {
-                name,
-                file: file_stem.clone(),
-                start_line,
-                cyclomatic_complexity: walker.cyclomatic_complexity,
-                nesting_depth: walker.max_nesting_depth,
-            });
-        }
-    }
-
-    for item in &syn_file.items {
-        if let syn::Item::Impl(item_impl) = item {
-            for item_impl_item in &item_impl.items {
-                if let syn::ImplItem::Fn(item_fn) = item_impl_item {
-                    let name = item_fn.sig.ident.to_string();
-                    let span = item_fn.span();
-                    let start_line = span.start().line as u32;
-
-                    let mut walker = ComplexityWalker::new();
-                    for stmt in &item_fn.block.stmts {
-                        walker.visit_stmt(stmt);
+            syn::Item::Impl(item_impl) => {
+                for impl_item in &item_impl.items {
+                    if let syn::ImplItem::Fn(item_fn) = impl_item {
+                        out.push(analyze_fn_block(
+                            item_fn.sig.ident.to_string(),
+                            file_stem,
+                            item_fn.span().start().line as u32,
+                            &item_fn.block,
+                        ));
                     }
-
-                    functions.push(FunctionComplexity {
-                        name,
-                        file: file_stem.clone(),
-                        start_line,
-                        cyclomatic_complexity: walker.cyclomatic_complexity,
-                        nesting_depth: walker.max_nesting_depth,
-                    });
                 }
             }
+            syn::Item::Trait(item_trait) => {
+                for trait_item in &item_trait.items {
+                    if let syn::TraitItem::Fn(item_fn) = trait_item
+                        && let Some(block) = &item_fn.default
+                    {
+                        out.push(analyze_fn_block(
+                            item_fn.sig.ident.to_string(),
+                            file_stem,
+                            item_fn.span().start().line as u32,
+                            block,
+                        ));
+                    }
+                }
+            }
+            syn::Item::Mod(item_mod) => {
+                if let Some((_, sub_items)) = &item_mod.content {
+                    collect_items_complexity(sub_items, file_stem, out);
+                }
+            }
+            _ => {}
         }
     }
+}
 
-    functions
+fn analyze_fn_block(
+    name: String,
+    file_stem: &str,
+    start_line: u32,
+    block: &syn::Block,
+) -> FunctionComplexity {
+    let mut walker = ComplexityWalker::new();
+    for stmt in &block.stmts {
+        walker.visit_stmt(stmt);
+    }
+    FunctionComplexity {
+        name,
+        file: file_stem.to_string(),
+        start_line,
+        cyclomatic_complexity: walker.cyclomatic_complexity,
+        nesting_depth: walker.max_nesting_depth,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -222,70 +252,20 @@ impl ComplexityCollector {
         sources: &[PathBuf],
     ) -> Result<CollectorOutput, CollectorError> {
         let start = std::time::Instant::now();
-
-        let mut all_functions: Vec<FunctionComplexity> = Vec::new();
-        let mut violations: Vec<ComplexityViolation> = Vec::new();
-
-        let mut max_cyclomatic: u32 = 0;
-        let mut max_nesting: u32 = 0;
+        let mut all_functions = Vec::new();
+        let mut violations = Vec::new();
+        let mut max_cyclomatic = 0u32;
+        let mut max_nesting = 0u32;
 
         for path in sources {
             let content = read_rust_source(ctx, path)?;
-            let funcs = extract_complexity(&content, path);
-            for func in funcs {
-                if func.cyclomatic_complexity > max_cyclomatic {
-                    max_cyclomatic = func.cyclomatic_complexity;
-                }
-                if func.nesting_depth > max_nesting {
-                    max_nesting = func.nesting_depth;
-                }
-
-                if let Some(max) = self.config.max_cyclomatic_per_function
-                    && func.cyclomatic_complexity > max
-                {
-                    violations.push(ComplexityViolation {
-                        rule_id: "complexity:max-cyclomatic-per-function".to_string(),
-                        file: func.file.clone(),
-                        line: func.start_line,
-                        function: Some(func.name.clone()),
-                        message: format!(
-                            "Function `{}` has cyclomatic complexity {}; maximum allowed is {}",
-                            func.name, func.cyclomatic_complexity, max
-                        ),
-                        actual: func.cyclomatic_complexity,
-                        threshold: max,
-                        severity: "major".to_string(),
-                    });
-                }
-                if let Some(max) = self.config.max_nesting_depth
-                    && func.nesting_depth > max
-                {
-                    violations.push(ComplexityViolation {
-                        rule_id: "complexity:max-nesting-depth".to_string(),
-                        file: func.file.clone(),
-                        line: func.start_line,
-                        function: Some(func.name.clone()),
-                        message: format!(
-                            "Function `{}` has nesting depth {}; maximum allowed is {}",
-                            func.name, func.nesting_depth, max
-                        ),
-                        actual: func.nesting_depth,
-                        threshold: max,
-                        severity: "major".to_string(),
-                    });
-                }
-
+            for func in extract_complexity(&content, path) {
+                max_cyclomatic = max_cyclomatic.max(func.cyclomatic_complexity);
+                max_nesting = max_nesting.max(func.nesting_depth);
+                self.check_violations(&func, &mut violations);
                 all_functions.push(func);
             }
         }
-
-        let duration_ms = start.elapsed().as_millis() as u64;
-
-        let status = if violations.is_empty() {
-            crate::schema::CollectorStatus::Pass
-        } else {
-            crate::schema::CollectorStatus::Fail
-        };
 
         let complex_functions = all_functions
             .iter()
@@ -295,6 +275,12 @@ impl ComplexityCollector {
                     .is_some_and(|max| f.cyclomatic_complexity > max)
             })
             .count() as u32;
+
+        let status = if violations.is_empty() {
+            crate::schema::CollectorStatus::Pass
+        } else {
+            crate::schema::CollectorStatus::Fail
+        };
 
         let details = serde_json::json!({
             "functions": all_functions.len() as u32,
@@ -306,10 +292,51 @@ impl ComplexityCollector {
 
         Ok(CollectorOutput {
             status,
-            duration_ms,
+            duration_ms: start.elapsed().as_millis() as u64,
             stdout: serde_json::to_string(&details).unwrap_or_default(),
             stderr: String::new(),
         })
+    }
+
+    fn check_violations(
+        &self,
+        func: &FunctionComplexity,
+        violations: &mut Vec<ComplexityViolation>,
+    ) {
+        if let Some(max) = self.config.max_cyclomatic_per_function
+            && func.cyclomatic_complexity > max
+        {
+            violations.push(ComplexityViolation {
+                rule_id: "complexity:max-cyclomatic-per-function".to_string(),
+                file: func.file.clone(),
+                line: func.start_line,
+                function: Some(func.name.clone()),
+                message: format!(
+                    "Function `{}` has cyclomatic complexity {}; maximum allowed is {}",
+                    func.name, func.cyclomatic_complexity, max
+                ),
+                actual: func.cyclomatic_complexity,
+                threshold: max,
+                severity: "major".to_string(),
+            });
+        }
+        if let Some(max) = self.config.max_nesting_depth
+            && func.nesting_depth > max
+        {
+            violations.push(ComplexityViolation {
+                rule_id: "complexity:max-nesting-depth".to_string(),
+                file: func.file.clone(),
+                line: func.start_line,
+                function: Some(func.name.clone()),
+                message: format!(
+                    "Function `{}` has nesting depth {}; maximum allowed is {}",
+                    func.name, func.nesting_depth, max
+                ),
+                actual: func.nesting_depth,
+                threshold: max,
+                severity: "major".to_string(),
+            });
+        }
     }
 }
 
@@ -439,7 +466,7 @@ mod tests {
         let content = "fn f(a: bool, b: bool) { if a && b { println!(\"both\"); } }";
         let dir = temp_file(content);
         let funcs = extract_complexity(content, &dir.path().join("test.rs"));
-        assert_eq!(funcs[0].cyclomatic_complexity, 2);
+        assert_eq!(funcs[0].cyclomatic_complexity, 3);
     }
 
     #[test]
@@ -447,7 +474,29 @@ mod tests {
         let content = "fn f(a: bool, b: bool) { if a || b { println!(\"either\"); } }";
         let dir = temp_file(content);
         let funcs = extract_complexity(content, &dir.path().join("test.rs"));
-        assert_eq!(funcs[0].cyclomatic_complexity, 2);
+        assert_eq!(funcs[0].cyclomatic_complexity, 3);
+    }
+
+    #[test]
+    fn test_match_counts_nesting_and_guards() {
+        let content = "fn f(x: i32) { match x { n if n > 0 => { if n > 10 {} } _ => {} } }";
+        let dir = temp_file(content);
+        let funcs = extract_complexity(content, &dir.path().join("test.rs"));
+        assert_eq!(funcs[0].nesting_depth, 2);
+        // 1 base + 1 match + 2 arms + 1 guard + 1 inner if = 6
+        assert_eq!(funcs[0].cyclomatic_complexity, 6);
+    }
+
+    #[test]
+    fn test_detects_functions_in_inline_mod_and_trait_default() {
+        let content = concat!(
+            "mod inner { fn nested(x: bool) { if x {} } }\n",
+            "trait Greeter { fn greet(&self) { if true {} } }\n"
+        );
+        let dir = temp_file(content);
+        let funcs = extract_complexity(content, &dir.path().join("test.rs"));
+        let names: Vec<&str> = funcs.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, vec!["nested", "greet"]);
     }
 
     #[test]
@@ -549,10 +598,11 @@ impl Foo {
 
     #[test]
     fn test_no_config_no_violations() {
-        let content = "fn f() { if true { for i in 0..10 { if i > 5 { println!(\"{i}\"); } } } } }";
+        let content = "fn f() { if true { for i in 0..10 { if i > 5 { println!(\"{i}\"); } } } }";
         let output = run_on_content(content);
         let details: serde_json::Value = serde_json::from_str(&output.stdout).unwrap();
 
+        assert_eq!(details["functions"], 1);
         assert_eq!(details["violations"].as_array().unwrap().len(), 0);
         assert_eq!(output.status, crate::schema::CollectorStatus::Pass);
     }

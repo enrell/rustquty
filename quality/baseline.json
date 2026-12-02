@@ -1,10 +1,10 @@
 {
   "schemaVersion": "1",
-  "createdAt": "2026-06-01T20:49:52Z",
-  "rustqutyVersion": "0.3.1",
+  "createdAt": "2026-12-02T19:08:50Z",
+  "rustqutyVersion": "0.4.3",
   "thresholds": {
     "fmt": {
-      "mustPass": false
+      "mustPass": true
     },
     "clippy": {
       "maxWarnings": 0
@@ -30,20 +30,20 @@
       "minScore": 0.0
     },
     "duplicates": {
-      "maxDuplicateLines": 3146
+      "maxDuplicateLines": 132
     },
     "loc": {
-      "maxLineLength": 269
+      "maxLineLength": 120
     },
     "size": {
-      "maxLinesPerFile": 802,
-      "maxCodeLinesPerFile": 727,
-      "maxLinesPerFunction": 256,
-      "maxParametersPerFunction": 4
+      "maxLinesPerFile": 755,
+      "maxCodeLinesPerFile": 684,
+      "maxLinesPerFunction": 80,
+      "maxParametersPerFunction": 6
     },
     "complexity": {
-      "maxCyclomaticPerFunction": 50,
-      "maxNestingDepth": 7
+      "maxCyclomaticPerFunction": 15,
+      "maxNestingDepth": 5
     }
   }
 }
