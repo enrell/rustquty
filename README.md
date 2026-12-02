@@ -77,8 +77,12 @@ Options:
           Quality scan profile: fast (fmt+clippy), full (all except mutants), deep (all) [default: full]
       --json
           Output JSON to stdout instead of human-readable format
+      --list-files
+          List the Rust source files in the effective native scan scope and exit
   -v, --verbose
           Show detailed violations with file:line info
+      --max-diagnostics <MAX_DIAGNOSTICS>
+          Detailed human diagnostics per collector (default: 20, 0: unlimited)
       --disable-collector <DISABLE_COLLECTOR>
           Disable a specific collector (can be specified multiple times)
   -h, --help
@@ -111,9 +115,44 @@ max-parameters-per-function = 5
 max-cyclomatic-per-function = 10
 max-nesting-depth = 5
 
+[scan]
+respect-gitignore = true
+include = ["**/*.rs"]
+exclude = [".cache/**", "vendor/**", "generated/**", "**/generated_*.rs"]
+
 [output]
 dir = "quality"
+max-diagnostics = 20
 ```
+
+### Source scope
+
+LOC, size, complexity, and duplication share one source list. Cargo controls the scope of external tools such as fmt, Clippy, and nextest.
+
+The scan walks regular `.rs` files, including eligible untracked files and hidden directories. It skips symlinks, directories named `target`, `.git`, or `quality`, and the effective report directory when it is a subdirectory of the project. Set `[output].dir` relative to the project or pass `--output-dir` relative to the working directory. Absolute paths also work.
+
+By default, discovery applies `.gitignore` rules, including nested rules and Git negation, plus the repository's local `.git/info/exclude`. It applies those patterns to the filesystem inventory without consulting Git's index, so force-tracked files can still match an ignore rule. It also reads `.gitignore` files in non-Git projects. Global Git ignores and `.ignore` files are disabled. Set `respect-gitignore = false` to skip Git ignore rules.
+
+Scan globs are case-sensitive and relative to the project root. Use `/` as the separator. A single `*` stays in one path component and `**` can match across directories. For example, `vendor/**` excludes a root-level subtree and `**/generated_*.rs` matches filenames at any depth. An omitted or empty `include` accepts every eligible Rust file. A matching exclusion takes precedence over inclusion. Built-in exclusions and Git ignore rules apply even to explicitly included files. Invalid globs report the configuration key and pattern.
+
+Inspect the sorted list without running collectors or writing reports.
+
+```bash
+rustquty --project-dir ./workspace --list-files
+rustquty --json --list-files
+```
+
+An empty listing succeeds and prints a count of zero, or `[]` in JSON. An empty scope in `collect` or `qa` exits with code 2 when a native source collector is enabled. Use `collect` after changing the scope so a subsequent standalone `gate` evaluates fresh metrics.
+
+### Diagnostic output
+
+`--verbose` shows detailed diagnostics in human output for `collect`, `gate`, and `qa`. Each collector shows its total, displayed, and omitted counts. For duplication, each block occurrence counts toward the limit. The default is 20 per collector. `--max-diagnostics` overrides `[output].max-diagnostics`. Set either to `0` to show every available detail.
+
+```bash
+rustquty --verbose --max-diagnostics 10 qa
+```
+
+The display limit applies only to human diagnostics. `metricsSummary.json` and `collect --json` contain the full collected details. `qa --json` and `gate --json` print the quality report with every gate violation.
 
 ### Absolute Thresholds (SonarQube Standards)
 
@@ -142,6 +181,10 @@ Precedence: CLI flags > rustquty.toml > built-in defaults
 | `metricsSummary.json` | Current metrics from all collectors |
 | `baseline.json` | Threshold values for gate comparison |
 | `qualityReport.json` | Gate result with violations if any |
+
+### Baselines after a scope change
+
+Baselines made with earlier versions may reflect ignored dependencies, build output, or generated sources. The baseline format stays compatible and records thresholds without a source-scope signature. After reviewing `--list-files`, run `rustquty collect` with the same profile and configuration used in CI, then use `rustquty update-baseline` to regenerate thresholds and review the changes. `qa` can initialize a missing baseline and preserves an existing baseline.
 
 ## GitHub Actions
 

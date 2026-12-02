@@ -13,7 +13,28 @@ pub struct Config {
     #[serde(default)]
     pub gate: ConfigGate,
     #[serde(default)]
+    pub scan: ConfigScan,
+    #[serde(default)]
     pub output: ConfigOutput,
+}
+
+/// Scope of native source analysis, relative to the project root.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct ConfigScan {
+    pub respect_gitignore: bool,
+    pub include: Vec<String>,
+    pub exclude: Vec<String>,
+}
+
+impl Default for ConfigScan {
+    fn default() -> Self {
+        Self {
+            respect_gitignore: true,
+            include: Vec::new(),
+            exclude: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -152,6 +173,9 @@ pub struct LocConfig {
 pub struct ConfigOutput {
     #[serde(default)]
     pub dir: Option<String>,
+    /// Maximum detailed diagnostics per collector in human output. Zero is unlimited.
+    #[serde(default)]
+    pub max_diagnostics: Option<usize>,
 }
 
 impl Config {
@@ -159,6 +183,7 @@ impl Config {
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         let contents = std::fs::read_to_string(path)?;
         let config: Config = toml::from_str(&contents)?;
+        crate::source::validate_scan_config(&config.scan)?;
         Ok(config)
     }
 }

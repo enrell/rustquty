@@ -50,7 +50,11 @@ impl Collector for MutantsCollector {
         let output_path = ctx.output_dir.join("mutants.out");
 
         let output = Command::new("cargo")
-            .args(["mutants", "--output", output_path.to_string_lossy().as_ref()])
+            .args([
+                "mutants",
+                "--output",
+                output_path.to_string_lossy().as_ref(),
+            ])
             .current_dir(&ctx.workspace_root)
             .output()
             .map_err(|e| CollectorError::IoError(e.to_string()))?;

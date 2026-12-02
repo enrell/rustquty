@@ -13,18 +13,35 @@ pub mod mutants;
 pub mod size;
 pub mod tests;
 
+use crate::config::ConfigScan;
 use crate::context::Context;
 use crate::schema::{
     AuditResult, ClippyLint, ClippyResult, CollectorStatus, ComplexityResult, CoverageResult,
     DenyResult, DuplicateBlock, DuplicateOccurrence, DuplicatesResult, FmtResult, HackResult,
     LocResult, LongLineDetail, MetricsSummary, MutantsResult, ProjectInfo, SizeResult, TestResult,
 };
-use std::path::Path;
+use crate::source::discover_rust_sources;
+use rayon::prelude::*;
+use std::path::{Path, PathBuf};
 
 pub trait Collector: Send + Sync {
     fn name(&self) -> &'static str;
     fn is_available(&self) -> bool;
     fn collect(&self, ctx: &Context) -> Result<CollectorOutput, CollectorError>;
+
+    /// Whether this collector needs the shared native source scope.
+    fn requires_source_files(&self) -> bool {
+        false
+    }
+
+    /// Collect metrics from source paths relative to `ctx.workspace_root`.
+    fn collect_with_sources(
+        &self,
+        ctx: &Context,
+        _sources: &[PathBuf],
+    ) -> Result<CollectorOutput, CollectorError> {
+        self.collect(ctx)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -47,14 +64,33 @@ pub enum CollectorError {
     IoError(String),
 }
 
-pub(crate) fn is_scannable_rust_file(path: &Path) -> bool {
-    if !path.is_file() || path.extension().is_none_or(|e| e != "rs") {
-        return false;
-    }
+fn collect_native_source(
+    collector: &impl Collector,
+    ctx: &Context,
+) -> Result<CollectorOutput, CollectorError> {
+    let sources = analysis_sources(ctx, &ConfigScan::default()).map_err(discovery_error)?;
+    collector.collect_with_sources(ctx, &sources)
+}
 
-    !path.components().any(|component| {
-        let name = component.as_os_str();
-        name == "target" || name == ".git" || name == "quality"
+fn discovery_error(error: anyhow::Error) -> CollectorError {
+    CollectorError::IoError(format!("{error:#}"))
+}
+
+fn analysis_sources(ctx: &Context, scan: &ConfigScan) -> anyhow::Result<Vec<PathBuf>> {
+    let sources = discover_rust_sources(ctx, scan)?;
+    if sources.is_empty() {
+        anyhow::bail!(
+            "no Rust source files discovered in {}; check [scan] and ignore rules",
+            ctx.workspace_root.display()
+        );
+    }
+    Ok(sources)
+}
+
+fn read_rust_source(ctx: &Context, relative_path: &Path) -> Result<String, CollectorError> {
+    let path = ctx.workspace_root.join(relative_path);
+    std::fs::read_to_string(&path).map_err(|error| {
+        CollectorError::IoError(format!("cannot read {}: {error}", path.display()))
     })
 }
 
@@ -80,65 +116,95 @@ impl Collector for MockCollector {
 
 /// Execute collectors and return raw results.
 ///
-/// Respects `ctx.disabled_collectors`. Skips unavailable collectors.
-/// Runs in parallel if `parallel` is true.
+/// Uses the default scan scope. Discovery failures are reported on the native collectors.
 pub fn execute_collectors<'a>(
     collectors: &'a [Box<dyn Collector>],
     ctx: &Context,
     parallel: bool,
 ) -> Vec<(&'a str, CollectorOutput)> {
-    if parallel {
-        use rayon::prelude::*;
-        collectors
-            .par_iter()
-            .filter(|col| {
-                let name_lower = col.name().to_lowercase();
-                !ctx.disabled_collectors
-                    .iter()
-                    .any(|c| c.to_string() == name_lower)
-            })
-            .filter(|col| col.is_available())
-            .flat_map(|col| match col.collect(ctx) {
-                Ok(o) => vec![(col.name(), o)],
-                Err(e) => {
-                    let output = CollectorOutput {
-                        status: CollectorStatus::Error,
-                        duration_ms: 0,
-                        stdout: String::new(),
-                        stderr: format!("{:?}", e),
-                    };
-                    vec![(col.name(), output)]
-                }
-            })
-            .collect()
-    } else {
-        let mut results = Vec::new();
-        for col in collectors {
-            let name_lower = col.name().to_lowercase();
-            if ctx
-                .disabled_collectors
-                .iter()
-                .any(|c| c.to_string() == name_lower)
-            {
-                continue;
-            }
-            if !col.is_available() {
-                continue;
-            }
-            match col.collect(ctx) {
-                Ok(o) => results.push((col.name(), o)),
-                Err(e) => {
-                    let output = CollectorOutput {
-                        status: CollectorStatus::Error,
-                        duration_ms: 0,
-                        stdout: String::new(),
-                        stderr: format!("{:?}", e),
-                    };
-                    results.push((col.name(), output));
-                }
-            }
+    let enabled = enabled_collectors(collectors, ctx);
+    let sources = shared_sources(&enabled, ctx, &ConfigScan::default());
+    run_enabled_collectors(&enabled, ctx, parallel, sources.as_deref())
+}
+
+/// Execute enabled, available collectors with one shared source discovery pass.
+/// Returns an error for incomplete native source analysis, including an empty source scope.
+pub fn execute_collectors_with_scan<'a>(
+    collectors: &'a [Box<dyn Collector>],
+    ctx: &Context,
+    parallel: bool,
+    scan: &ConfigScan,
+) -> anyhow::Result<Vec<(&'a str, CollectorOutput)>> {
+    let enabled = enabled_collectors(collectors, ctx);
+    let sources = shared_sources(&enabled, ctx, scan)?;
+    let results = run_enabled_collectors(&enabled, ctx, parallel, Ok(&sources));
+    for (collector, (name, output)) in enabled.iter().zip(&results) {
+        if collector.requires_source_files() && output.status == CollectorStatus::Error {
+            anyhow::bail!("{name} collector failed: {}", output.stderr);
         }
-        results
+    }
+    Ok(results)
+}
+
+fn enabled_collectors<'a>(
+    collectors: &'a [Box<dyn Collector>],
+    ctx: &Context,
+) -> Vec<&'a dyn Collector> {
+    collectors
+        .iter()
+        .map(Box::as_ref)
+        .filter(|collector| {
+            let name = collector.name().to_ascii_lowercase();
+            !ctx.disabled_collectors
+                .iter()
+                .any(|disabled| disabled.to_string() == name)
+                && collector.is_available()
+        })
+        .collect()
+}
+
+fn shared_sources(
+    collectors: &[&dyn Collector],
+    ctx: &Context,
+    scan: &ConfigScan,
+) -> anyhow::Result<Vec<PathBuf>> {
+    if collectors
+        .iter()
+        .any(|collector| collector.requires_source_files())
+    {
+        analysis_sources(ctx, scan)
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+fn run_enabled_collectors<'a>(
+    collectors: &[&'a dyn Collector],
+    ctx: &Context,
+    parallel: bool,
+    sources: Result<&[PathBuf], &anyhow::Error>,
+) -> Vec<(&'a str, CollectorOutput)> {
+    let run = |&collector: &&'a dyn Collector| {
+        let result = if collector.requires_source_files() {
+            match sources {
+                Ok(sources) => collector.collect_with_sources(ctx, sources),
+                Err(error) => Err(CollectorError::IoError(format!("{error:#}"))),
+            }
+        } else {
+            collector.collect(ctx)
+        };
+        let output = result.unwrap_or_else(|error| CollectorOutput {
+            status: CollectorStatus::Error,
+            duration_ms: 0,
+            stdout: String::new(),
+            stderr: error.to_string(),
+        });
+        (collector.name(), output)
+    };
+    if parallel {
+        collectors.par_iter().map(run).collect()
+    } else {
+        collectors.iter().map(run).collect()
     }
 }
 

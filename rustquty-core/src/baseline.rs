@@ -5,6 +5,7 @@ use crate::schema::{
     DenyThreshold, DuplicatesThreshold, FmtThreshold, HackThreshold, LocThreshold,
     MutantsThreshold, SizeThreshold, TestThreshold, Thresholds,
 };
+use std::io::{ErrorKind, Write};
 use std::path::Path;
 
 pub struct BaselineWriter;
@@ -16,10 +17,6 @@ impl BaselineWriter {
         output_path: &Path,
         force: bool,
     ) -> anyhow::Result<()> {
-        if output_path.exists() && !force {
-            anyhow::bail!("baseline file already exists; use --force to overwrite");
-        }
-
         let thresholds = Thresholds {
             fmt: FmtThreshold {
                 must_pass: summary.collectors.fmt.status == crate::schema::CollectorStatus::Pass,
@@ -81,7 +78,18 @@ impl BaselineWriter {
         };
 
         let json = serde_json::to_string_pretty(&baseline)?;
-        std::fs::write(output_path, json)?;
+        if force {
+            std::fs::write(output_path, json)?;
+        } else {
+            let mut file = match std::fs::File::create_new(output_path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                    anyhow::bail!("baseline file already exists; use --force to overwrite");
+                }
+                Err(error) => return Err(error.into()),
+            };
+            file.write_all(json.as_bytes())?;
+        }
         Ok(())
     }
 

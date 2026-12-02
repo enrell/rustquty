@@ -1,16 +1,21 @@
 //! rustquty CLI — local-first quality scanner for Rust projects.
 
 mod collectors;
+mod diagnostics;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result, bail};
 use clap::{Parser, Subcommand};
+use rustquty_core::source::discover_rust_sources;
 use rustquty_core::{
     BaselineWriter, Gate,
-    config::{ComplexityConfig, Config, SizeConfig},
+    config::{ComplexityConfig, Config, ConfigScan, SizeConfig},
     context::{CollectorName, Context, Profile},
     schema::{CollectorStatus, GateResult, MetricsSummary, QualityReport},
 };
 use std::path::PathBuf;
+use std::process::ExitCode;
+
+const DEFAULT_MAX_DIAGNOSTICS: usize = 20;
 
 /// Detect Rust edition from Cargo.toml
 fn detect_rust_edition(workspace_root: &PathBuf) -> String {
@@ -95,9 +100,17 @@ struct Cli {
     #[arg(long, global = true)]
     json: bool,
 
+    /// List the Rust source files in the effective native scan scope and exit
+    #[arg(long, global = true)]
+    list_files: bool,
+
     /// Show detailed violations with file:line info
     #[arg(long, short = 'v', global = true)]
     verbose: bool,
+
+    /// Detailed human diagnostics per collector (default: 20, 0: unlimited)
+    #[arg(long, global = true)]
+    max_diagnostics: Option<usize>,
 
     /// Disable a specific collector (can be specified multiple times)
     #[arg(long, global = true, value_delimiter = ',')]
@@ -135,67 +148,84 @@ enum Commands {
     Doctor,
 }
 
-fn main() -> Result<()> {
-    let cli = Cli::parse();
+fn main() -> ExitCode {
+    match run() {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("error: {error:#}");
+            ExitCode::from(2)
+        }
+    }
+}
 
+fn run() -> Result<ExitCode> {
+    let cli = Cli::parse();
+    let cwd = std::env::current_dir()?;
     let project_dir = cli
         .project_dir
-        .unwrap_or_else(|| std::env::current_dir().unwrap());
-    let output_dir = cli
-        .output_dir
-        .unwrap_or_else(|| project_dir.join("quality"));
-
-    // Load rustquty.toml config if present
+        .map_or_else(|| cwd.clone(), |dir| cwd.join(dir));
     let config_path = project_dir.join("rustquty.toml");
-    let config = if config_path.exists() {
-        match Config::load(&config_path) {
-            Ok(c) => Some(c),
-            Err(e) => {
-                eprintln!("warning: failed to load {}: {}", config_path.display(), e);
-                None
-            }
-        }
+    let config = if config_path
+        .try_exists()
+        .with_context(|| format!("cannot access {}", config_path.display()))?
+    {
+        Config::load(&config_path)
+            .with_context(|| format!("failed to load {}", config_path.display()))?
     } else {
-        None
+        Config::default()
     };
+    let output_dir = cli.output_dir.map_or_else(
+        || project_dir.join(config.output.dir.as_deref().unwrap_or("quality")),
+        |dir| cwd.join(dir),
+    );
+    let mut ctx = Context::new(project_dir).with_output_dir(output_dir.clone());
+    let max_diagnostics = cli
+        .max_diagnostics
+        .or(config.output.max_diagnostics)
+        .unwrap_or(DEFAULT_MAX_DIAGNOSTICS);
 
-    let profile: Profile = cli.profile.parse().unwrap_or_else(|_| {
-        config
-            .as_ref()
-            .and_then(|c| c.profile.default.parse().ok())
-            .unwrap_or(Profile::Full)
-    });
+    if cli.list_files {
+        if cli.command.is_some() {
+            bail!("--list-files must be used without a subcommand");
+        }
+        let sources = discover_rust_sources(&ctx, &config.scan)?;
+        if cli.json {
+            println!("{}", serde_json::to_string_pretty(&sources)?);
+        } else {
+            for path in &sources {
+                println!("{}", path.display());
+            }
+            println!("Discovered Rust source files: {}", sources.len());
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    ctx.profile = cli
+        .profile
+        .parse()
+        .unwrap_or_else(|_| config.profile.default.parse().unwrap_or_default());
 
     // Extract size config from TOML if present, falling back to [gate.defaults].
-    let defaults = config.as_ref().and_then(|c| c.gate.defaults.as_ref());
-    let size_config = config
-        .as_ref()
-        .and_then(|c| c.gate.size.clone())
-        .or_else(|| {
-            defaults.map(|d| rustquty_core::config::SizeConfig {
-                max_lines_per_file: d.max_lines_per_file,
-                max_code_lines_per_file: d.max_code_lines_per_file,
-                max_lines_per_function: d.max_lines_per_function,
-                max_parameters_per_function: d.max_parameters_per_function,
-            })
-        });
-    let complexity_config = config
-        .as_ref()
-        .and_then(|c| c.gate.complexity.clone())
-        .or_else(|| {
-            defaults.map(|d| rustquty_core::config::ComplexityConfig {
-                max_cyclomatic_per_function: d.max_cyclomatic_per_function,
-                max_nesting_depth: d.max_nesting_depth,
-            })
-        });
-    let loc_config = config
-        .as_ref()
-        .and_then(|c| c.gate.loc.clone())
-        .or_else(|| {
-            defaults.map(|d| rustquty_core::config::LocConfig {
-                max_line_length: d.max_line_length,
-            })
-        });
+    let defaults = config.gate.defaults.as_ref();
+    let size_config = config.gate.size.or_else(|| {
+        defaults.map(|d| rustquty_core::config::SizeConfig {
+            max_lines_per_file: d.max_lines_per_file,
+            max_code_lines_per_file: d.max_code_lines_per_file,
+            max_lines_per_function: d.max_lines_per_function,
+            max_parameters_per_function: d.max_parameters_per_function,
+        })
+    });
+    let complexity_config = config.gate.complexity.or_else(|| {
+        defaults.map(|d| rustquty_core::config::ComplexityConfig {
+            max_cyclomatic_per_function: d.max_cyclomatic_per_function,
+            max_nesting_depth: d.max_nesting_depth,
+        })
+    });
+    let loc_config = config.gate.loc.or_else(|| {
+        defaults.map(|d| rustquty_core::config::LocConfig {
+            max_line_length: d.max_line_length,
+        })
+    });
 
     // Build GateConfig from [gate.defaults] in TOML (absolute thresholds).
     let gate_config = defaults.map(|d| rustquty_core::gate::GateConfig {
@@ -210,11 +240,6 @@ fn main() -> Result<()> {
         max_clippy_warnings: d.max_clippy_warnings,
         max_line_length: d.max_line_length,
     });
-
-    // Build context with CLI overrides
-    let mut ctx = Context::new(project_dir.clone())
-        .with_profile(profile)
-        .with_output_dir(output_dir.clone());
 
     // Apply --disable-collector flags
     for name in &cli.disable_collector {
@@ -244,17 +269,22 @@ fn main() -> Result<()> {
         Commands::Collect => {
             let summary = run_collectors(
                 &ctx,
-                size_config.clone(),
-                complexity_config.clone(),
-                loc_config.clone(),
+                &config.scan,
+                size_config,
+                complexity_config,
+                loc_config,
             )?;
             let json = serde_json::to_string_pretty(&summary)?;
             let path = output_dir.join("metricsSummary.json");
+            std::fs::create_dir_all(&output_dir)?;
             std::fs::write(&path, &json)?;
             if cli.json {
                 println!("{}", json);
             } else {
                 print_human_summary(&summary);
+                if cli.verbose {
+                    diagnostics::print(&summary, max_diagnostics, &path);
+                }
             }
         }
 
@@ -275,23 +305,28 @@ fn main() -> Result<()> {
             if cli.json {
                 println!("{}", json);
             } else {
-                print_human_report(&report, Some(&summary), cli.verbose);
+                print_human_report(&report);
+                if cli.verbose {
+                    diagnostics::print(&summary, max_diagnostics, &summary_path);
+                }
             }
 
             if matches!(report.gate_result, GateResult::Fail) {
-                std::process::exit(1);
+                return Ok(ExitCode::FAILURE);
             }
         }
 
         Commands::Qa => {
             let summary = run_collectors(
                 &ctx,
-                size_config.clone(),
-                complexity_config.clone(),
-                loc_config.clone(),
+                &config.scan,
+                size_config,
+                complexity_config,
+                loc_config,
             )?;
             let json = serde_json::to_string_pretty(&summary)?;
             let path = output_dir.join("metricsSummary.json");
+            std::fs::create_dir_all(&output_dir)?;
             std::fs::write(&path, &json)?;
 
             let baseline_path = output_dir.join("baseline.json");
@@ -308,11 +343,14 @@ fn main() -> Result<()> {
             if cli.json {
                 println!("{}", report_json);
             } else {
-                print_human_report(&report, Some(&summary), cli.verbose);
+                print_human_report(&report);
+                if cli.verbose {
+                    diagnostics::print(&summary, max_diagnostics, &path);
+                }
             }
 
             if matches!(report.gate_result, GateResult::Fail) {
-                std::process::exit(1);
+                return Ok(ExitCode::FAILURE);
             }
         }
 
@@ -353,11 +391,12 @@ fn main() -> Result<()> {
         }
     }
 
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
 fn run_collectors(
     ctx: &Context,
+    scan: &ConfigScan,
     size_config: Option<SizeConfig>,
     complexity_config: Option<ComplexityConfig>,
     loc_config: Option<rustquty_core::config::LocConfig>,
@@ -372,7 +411,8 @@ fn run_collectors(
         .collect();
 
     let parallel = matches!(ctx.profile, Profile::Full | Profile::Deep);
-    let results = rustquty_core::collector::execute_collectors(&enabled, ctx, parallel);
+    let results =
+        rustquty_core::collector::execute_collectors_with_scan(&enabled, ctx, parallel, scan)?;
 
     let project_name = ctx
         .workspace_root
@@ -498,7 +538,7 @@ fn print_human_summary(summary: &MetricsSummary) {
     );
 }
 
-fn print_human_report(report: &QualityReport, summary: Option<&MetricsSummary>, verbose: bool) {
+fn print_human_report(report: &QualityReport) {
     println!("────────────────────────────────────────────────────");
     let s = &report.summary;
     println!(
@@ -524,91 +564,6 @@ fn print_human_report(report: &QualityReport, summary: Option<&MetricsSummary>, 
                 "  - {}: {} (baseline: {}, current: {})",
                 v.collector, v.metric, v.baseline_value, v.current_value
             );
-        }
-    }
-
-    // Show detailed violations from metrics if available
-    if verbose {
-        if let Some(metrics) = summary {
-            let size_v = &metrics.collectors.size.violations;
-            if !size_v.is_empty() {
-                println!("\nsize violations:");
-                for v in size_v {
-                    let loc = if v.function.is_some() {
-                        format!("{}:{}", v.file, v.line)
-                    } else {
-                        v.file.clone()
-                    };
-                    println!(
-                        "  {}:{}  {} ({} > {})  [{}]",
-                        v.rule_id, loc, v.message, v.actual, v.threshold, v.severity
-                    );
-                }
-            }
-
-            let cx_v = &metrics.collectors.complexity.violations;
-            if !cx_v.is_empty() {
-                println!("\ncomplexity violations:");
-                for v in cx_v {
-                    let loc = if v.function.is_some() {
-                        format!("{}:{}", v.file, v.line)
-                    } else {
-                        v.file.clone()
-                    };
-                    println!(
-                        "  {}:{}  {} ({} > {})  [{}]",
-                        v.rule_id, loc, v.message, v.actual, v.threshold, v.severity
-                    );
-                }
-            }
-
-            if metrics.collectors.loc.long_lines > 0 {
-                println!(
-                    "\nloc: {} lines exceed max length ({})",
-                    metrics.collectors.loc.long_lines,
-                    metrics.collectors.loc.max_line_length_allowed
-                );
-                for detail in &metrics.collectors.loc.long_line_details {
-                    println!(
-                        "  {}:{}  length {} > {}",
-                        detail.file, detail.line, detail.length, detail.threshold
-                    );
-                }
-                if metrics.collectors.loc.long_line_details_omitted > 0 {
-                    println!(
-                        "  ... {} additional long line(s) omitted",
-                        metrics.collectors.loc.long_line_details_omitted
-                    );
-                }
-            }
-
-            if metrics.collectors.duplicates.duplicate_lines > 0 {
-                println!(
-                    "\nduplicates: {} duplicate line(s) across {} file(s)",
-                    metrics.collectors.duplicates.duplicate_lines,
-                    metrics.collectors.duplicates.files_with_duplicates
-                );
-                for block in &metrics.collectors.duplicates.duplicate_blocks {
-                    println!(
-                        "  block: {} line(s), {} token(s), {} occurrence(s)",
-                        block.lines,
-                        block.tokens,
-                        block.occurrences.len()
-                    );
-                    for occurrence in &block.occurrences {
-                        println!(
-                            "    {}:{}-{}",
-                            occurrence.file, occurrence.start_line, occurrence.end_line
-                        );
-                    }
-                }
-                if metrics.collectors.duplicates.duplicate_blocks_omitted > 0 {
-                    println!(
-                        "  ... {} additional duplicate block(s) omitted",
-                        metrics.collectors.duplicates.duplicate_blocks_omitted
-                    );
-                }
-            }
         }
     }
 }

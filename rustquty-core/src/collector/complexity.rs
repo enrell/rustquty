@@ -1,12 +1,10 @@
 //! Complexity collector — measures cyclomatic complexity and nesting depth per function.
 
-use super::{Collector, CollectorError, CollectorOutput};
+use super::{Collector, CollectorError, CollectorOutput, collect_native_source, read_rust_source};
 use crate::config::ComplexityConfig;
 use crate::context::Context;
-use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use syn::visit::Visit;
-use walkdir::WalkDir;
 
 /// A detected function with complexity metrics.
 #[derive(Debug, Clone)]
@@ -144,10 +142,7 @@ fn extract_complexity(content: &str, file_path: &Path) -> Vec<FunctionComplexity
     use syn::spanned::Spanned;
 
     let mut functions = Vec::new();
-    let file_stem = file_path
-        .file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "unknown".to_string());
+    let file_stem = file_path.to_string_lossy().into_owned();
 
     let Ok(syn_file) = syn::parse_file(content) else {
         return functions;
@@ -221,7 +216,11 @@ impl ComplexityCollector {
         Self { config }
     }
 
-    fn collect_impl(&self, ctx: &Context) -> Result<CollectorOutput, CollectorError> {
+    fn collect_impl(
+        &self,
+        ctx: &Context,
+        sources: &[PathBuf],
+    ) -> Result<CollectorOutput, CollectorError> {
         let start = std::time::Instant::now();
 
         let mut all_functions: Vec<FunctionComplexity> = Vec::new();
@@ -230,62 +229,53 @@ impl ComplexityCollector {
         let mut max_cyclomatic: u32 = 0;
         let mut max_nesting: u32 = 0;
 
-        for entry in WalkDir::new(&ctx.workspace_root)
-            .into_iter()
-            .filter_map(|e| e.ok())
-        {
-            let path = entry.path();
-            if path.is_file()
-                && path.extension().is_some_and(|e| e == "rs")
-                && let Ok(content) = fs::read_to_string(path)
-            {
-                let funcs = extract_complexity(&content, path);
-                for func in funcs {
-                    if func.cyclomatic_complexity > max_cyclomatic {
-                        max_cyclomatic = func.cyclomatic_complexity;
-                    }
-                    if func.nesting_depth > max_nesting {
-                        max_nesting = func.nesting_depth;
-                    }
-
-                    if let Some(max) = self.config.max_cyclomatic_per_function
-                        && func.cyclomatic_complexity > max
-                    {
-                        violations.push(ComplexityViolation {
-                                rule_id: "complexity:max-cyclomatic-per-function"
-                                    .to_string(),
-                                file: func.file.clone(),
-                                line: func.start_line,
-                                function: Some(func.name.clone()),
-                                message: format!(
-                                    "Function `{}` has cyclomatic complexity {}; maximum allowed is {}",
-                                    func.name, func.cyclomatic_complexity, max
-                                ),
-                                actual: func.cyclomatic_complexity,
-                                threshold: max,
-                                severity: "major".to_string(),
-                            });
-                    }
-                    if let Some(max) = self.config.max_nesting_depth
-                        && func.nesting_depth > max
-                    {
-                        violations.push(ComplexityViolation {
-                            rule_id: "complexity:max-nesting-depth".to_string(),
-                            file: func.file.clone(),
-                            line: func.start_line,
-                            function: Some(func.name.clone()),
-                            message: format!(
-                                "Function `{}` has nesting depth {}; maximum allowed is {}",
-                                func.name, func.nesting_depth, max
-                            ),
-                            actual: func.nesting_depth,
-                            threshold: max,
-                            severity: "major".to_string(),
-                        });
-                    }
-
-                    all_functions.push(func);
+        for path in sources {
+            let content = read_rust_source(ctx, path)?;
+            let funcs = extract_complexity(&content, path);
+            for func in funcs {
+                if func.cyclomatic_complexity > max_cyclomatic {
+                    max_cyclomatic = func.cyclomatic_complexity;
                 }
+                if func.nesting_depth > max_nesting {
+                    max_nesting = func.nesting_depth;
+                }
+
+                if let Some(max) = self.config.max_cyclomatic_per_function
+                    && func.cyclomatic_complexity > max
+                {
+                    violations.push(ComplexityViolation {
+                        rule_id: "complexity:max-cyclomatic-per-function".to_string(),
+                        file: func.file.clone(),
+                        line: func.start_line,
+                        function: Some(func.name.clone()),
+                        message: format!(
+                            "Function `{}` has cyclomatic complexity {}; maximum allowed is {}",
+                            func.name, func.cyclomatic_complexity, max
+                        ),
+                        actual: func.cyclomatic_complexity,
+                        threshold: max,
+                        severity: "major".to_string(),
+                    });
+                }
+                if let Some(max) = self.config.max_nesting_depth
+                    && func.nesting_depth > max
+                {
+                    violations.push(ComplexityViolation {
+                        rule_id: "complexity:max-nesting-depth".to_string(),
+                        file: func.file.clone(),
+                        line: func.start_line,
+                        function: Some(func.name.clone()),
+                        message: format!(
+                            "Function `{}` has nesting depth {}; maximum allowed is {}",
+                            func.name, func.nesting_depth, max
+                        ),
+                        actual: func.nesting_depth,
+                        threshold: max,
+                        severity: "major".to_string(),
+                    });
+                }
+
+                all_functions.push(func);
             }
         }
 
@@ -333,7 +323,19 @@ impl Collector for ComplexityCollector {
     }
 
     fn collect(&self, ctx: &Context) -> Result<CollectorOutput, CollectorError> {
-        self.collect_impl(ctx)
+        collect_native_source(self, ctx)
+    }
+
+    fn requires_source_files(&self) -> bool {
+        true
+    }
+
+    fn collect_with_sources(
+        &self,
+        ctx: &Context,
+        sources: &[PathBuf],
+    ) -> Result<CollectorOutput, CollectorError> {
+        self.collect_impl(ctx, sources)
     }
 }
 

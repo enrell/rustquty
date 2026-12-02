@@ -15,7 +15,8 @@ anyhow = "1"
 toml = "0.8"
 tempfile = "3"
 rayon = "1"
-walkdir = "2"
+globset = "0.4"
+ignore = "0.4"
 syn = { version = "2", features = ["full", "visit"] }
 proc-macro2 = { version = "1", features = ["span-locations"] }
 quote = "1"
