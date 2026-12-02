@@ -188,7 +188,7 @@ Baselines made with earlier versions may reflect ignored dependencies, build out
 
 ## GitHub Actions
 
-Add to your workflow (see [`.github/workflows/ci.yml`](.github/workflows/ci.yml) in this repository):
+Add to your workflow:
 
 ```yaml
 jobs:

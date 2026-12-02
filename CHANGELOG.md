@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Configure native source scope with `[scan]` and inspect the sorted paths with `--list-files` or `--json --list-files`.
 - Set a per-collector verbose diagnostic limit with `[output].max-diagnostics` or `--max-diagnostics`.
-- GitHub Actions CI workflow (`.github/workflows/ci.yml`) running `rustfmt`, `clippy`, workspace tests, and `rustdoc`.
+- Workspace `deny.toml` policy for `cargo-deny` (`advisories`, `bans`, `licenses`, and `sources`).
 
 ### Changed
 
