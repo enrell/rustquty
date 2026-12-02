@@ -1,7 +1,7 @@
 {
   "schemaVersion": "1",
-  "generatedAt": "2026-12-02T19:25:17Z",
-  "rustqutyVersion": "0.4.3",
+  "generatedAt": "2026-12-02T19:26:45Z",
+  "rustqutyVersion": "0.5.0",
   "project": {
     "name": "rustquty",
     "rustEdition": "2024",
