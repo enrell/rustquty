@@ -16,12 +16,14 @@ pub mod tests;
 use crate::config::ConfigScan;
 use crate::context::Context;
 use crate::schema::{
-    AuditResult, ClippyLint, ClippyResult, CollectorStatus, ComplexityResult, CoverageResult,
-    DenyResult, DuplicateBlock, DuplicateOccurrence, DuplicatesResult, FmtResult, HackResult,
-    LocResult, LongLineDetail, MetricsSummary, MutantsResult, ProjectInfo, SizeResult, TestResult,
+    AuditResult, ClippyLint, ClippyResult, CollectorStatus, CollectorsSummary, ComplexityResult,
+    ComplexityViolation, CoverageResult, DenyResult, DuplicateBlock, DuplicateOccurrence,
+    DuplicatesResult, FmtResult, HackResult, LocResult, LongLineDetail, MetricsSummary,
+    MutantsResult, ProjectInfo, SizeResult, SizeViolation, TestResult,
 };
 use crate::source::discover_rust_sources;
 use rayon::prelude::*;
+use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 pub trait Collector: Send + Sync {
@@ -217,47 +219,77 @@ pub fn assemble_results(
     rust_edition: &str,
     workspace_root: &str,
 ) -> MetricsSummary {
-    let mut fmt_result = FmtResult {
-        status: CollectorStatus::Skipped,
-        details: Default::default(),
-    };
-    let mut clippy_result = ClippyResult {
-        status: CollectorStatus::Skipped,
-        warning_count: 0,
-        details: vec![],
-    };
-    let mut test_result = TestResult {
-        status: CollectorStatus::Skipped,
-        passed: 0,
-        failed: 0,
-        ignored: 0,
-        runner: None,
-    };
-    let mut coverage_result = CoverageResult {
-        status: CollectorStatus::Skipped,
-        line_percent: 0.0,
-    };
-    let mut deny_result = DenyResult {
-        status: CollectorStatus::Skipped,
-        banned_count: 0,
-        license_violations: 0,
-    };
-    let mut audit_result = AuditResult {
-        status: CollectorStatus::Skipped,
-        vulnerability_count: 0,
-        critical_count: 0,
-    };
-    let mut hack_result = HackResult {
-        status: CollectorStatus::Skipped,
-        feature_combinations_tested: 0,
-    };
-    let mut mutants_result = MutantsResult {
-        status: CollectorStatus::Skipped,
-        mutation_score: 0.0,
-        caught: 0,
-        missed: 0,
-    };
-    let mut duplicates_result = DuplicatesResult {
+    let mut collectors = skipped_collectors_summary();
+
+    for (name, output) in results {
+        let details = serde_json::from_str::<Value>(&output.stdout).ok();
+        apply_collector_output(&mut collectors, name, &output.status, details.as_ref());
+    }
+
+    MetricsSummary {
+        schema_version: "1".to_string(),
+        generated_at: crate::util::chrono_now(),
+        rustquty_version: env!("CARGO_PKG_VERSION").to_string(),
+        project: ProjectInfo {
+            name: project_name.to_string(),
+            rust_edition: rust_edition.to_string(),
+            workspace_root: workspace_root.to_string(),
+        },
+        collectors,
+    }
+}
+
+fn skipped_collectors_summary() -> CollectorsSummary {
+    CollectorsSummary {
+        fmt: FmtResult {
+            status: CollectorStatus::Skipped,
+            details: Default::default(),
+        },
+        clippy: ClippyResult {
+            status: CollectorStatus::Skipped,
+            warning_count: 0,
+            details: vec![],
+        },
+        tests: TestResult {
+            status: CollectorStatus::Skipped,
+            passed: 0,
+            failed: 0,
+            ignored: 0,
+            runner: None,
+        },
+        coverage: CoverageResult {
+            status: CollectorStatus::Skipped,
+            line_percent: 0.0,
+        },
+        deny: DenyResult {
+            status: CollectorStatus::Skipped,
+            banned_count: 0,
+            license_violations: 0,
+        },
+        audit: AuditResult {
+            status: CollectorStatus::Skipped,
+            vulnerability_count: 0,
+            critical_count: 0,
+        },
+        hack: HackResult {
+            status: CollectorStatus::Skipped,
+            feature_combinations_tested: 0,
+        },
+        mutants: MutantsResult {
+            status: CollectorStatus::Skipped,
+            mutation_score: 0.0,
+            caught: 0,
+            missed: 0,
+        },
+        duplicates: skipped_duplicates(),
+        loc: skipped_loc(),
+        size: skipped_size(),
+        complexity: skipped_complexity(),
+    }
+}
+
+fn skipped_duplicates() -> DuplicatesResult {
+    DuplicatesResult {
         status: CollectorStatus::Skipped,
         total_lines: 0,
         duplicate_lines: 0,
@@ -265,8 +297,11 @@ pub fn assemble_results(
         duplicate_files: vec![],
         duplicate_blocks: vec![],
         duplicate_blocks_omitted: 0,
-    };
-    let mut loc_result = LocResult {
+    }
+}
+
+fn skipped_loc() -> LocResult {
+    LocResult {
         status: CollectorStatus::Skipped,
         total_lines: 0,
         code_lines: 0,
@@ -280,8 +315,11 @@ pub fn assemble_results(
         long_line_files: vec![],
         long_line_details: vec![],
         long_line_details_omitted: 0,
-    };
-    let mut size_result = SizeResult {
+    }
+}
+
+fn skipped_size() -> SizeResult {
+    SizeResult {
         status: CollectorStatus::Skipped,
         files: 0,
         max_lines_per_file: 0,
@@ -289,241 +327,239 @@ pub fn assemble_results(
         max_lines_per_function: 0,
         max_parameters_per_function: 0,
         violations: vec![],
-    };
-    let mut complexity_result = ComplexityResult {
+    }
+}
+
+fn skipped_complexity() -> ComplexityResult {
+    ComplexityResult {
         status: CollectorStatus::Skipped,
         functions: 0,
         max_cyclomatic_complexity: 0,
         max_nesting_depth: 0,
         complex_functions: 0,
         violations: vec![],
-    };
+    }
+}
 
-    for (name, output) in results {
-        let details = serde_json::from_str::<serde_json::Value>(&output.stdout).ok();
-        match *name {
-            "fmt" => fmt_result.status.clone_from(&output.status),
-            "clippy" => {
-                if let Some(ref d) = details {
-                    clippy_result.warning_count = d["warningCount"].as_u64().unwrap_or(0) as u32;
-                    if let Some(arr) = d["details"].as_array() {
-                        clippy_result.details = arr
-                            .iter()
-                            .map(|v| ClippyLint {
-                                code: v["code"].as_str().unwrap_or("").to_string(),
-                                message: v["message"].as_str().unwrap_or("").to_string(),
-                                file: v["file"].as_str().map(String::from),
-                                line: v["line"].as_u64().map(|v| v as u32),
-                            })
-                            .collect();
-                    }
-                }
-                clippy_result.status.clone_from(&output.status);
-            }
-            "tests" => {
-                if let Some(ref d) = details {
-                    test_result.passed = d["passed"].as_u64().unwrap_or(0) as u32;
-                    test_result.failed = d["failed"].as_u64().unwrap_or(0) as u32;
-                    test_result.ignored = d["ignored"].as_u64().unwrap_or(0) as u32;
-                    test_result.runner = d["runner"].as_str().map(String::from);
-                }
-                test_result.status.clone_from(&output.status);
-            }
-            "coverage" => {
-                if let Some(ref d) = details {
-                    coverage_result.line_percent = d["linePercent"].as_f64().unwrap_or(0.0);
-                }
-                coverage_result.status.clone_from(&output.status);
-            }
-            "deny" => {
-                if let Some(ref d) = details {
-                    deny_result.banned_count = d["bannedCount"].as_u64().unwrap_or(0) as u32;
-                    deny_result.license_violations =
-                        d["licenseViolations"].as_u64().unwrap_or(0) as u32;
-                }
-                deny_result.status.clone_from(&output.status);
-            }
-            "audit" => {
-                if let Some(ref d) = details {
-                    audit_result.vulnerability_count =
-                        d["vulnerabilityCount"].as_u64().unwrap_or(0) as u32;
-                    audit_result.critical_count = d["criticalCount"].as_u64().unwrap_or(0) as u32;
-                }
-                audit_result.status.clone_from(&output.status);
-            }
-            "hack" => {
-                if let Some(ref d) = details {
-                    hack_result.feature_combinations_tested =
-                        d["featureCombinationsTested"].as_u64().unwrap_or(0) as u32;
-                }
-                hack_result.status.clone_from(&output.status);
-            }
-            "mutants" => mutants_result.status.clone_from(&output.status),
-            "duplicates" => {
-                if let Some(ref d) = details {
-                    duplicates_result.total_lines = d["totalLines"].as_u64().unwrap_or(0) as u32;
-                    duplicates_result.duplicate_lines =
-                        d["duplicateLines"].as_u64().unwrap_or(0) as u32;
-                    duplicates_result.files_with_duplicates =
-                        d["filesWithDuplicates"].as_u64().unwrap_or(0) as u32;
-                    if let Some(arr) = d["duplicateFiles"].as_array() {
-                        duplicates_result.duplicate_files = arr
-                            .iter()
-                            .filter_map(|v| v.as_str().map(String::from))
-                            .collect();
-                    }
-                    if let Some(arr) = d["duplicateBlocks"].as_array() {
-                        duplicates_result.duplicate_blocks = arr
-                            .iter()
-                            .map(|block| DuplicateBlock {
-                                lines: block["lines"].as_u64().unwrap_or(0) as u32,
-                                tokens: block["tokens"].as_u64().unwrap_or(0) as u32,
-                                occurrences: block["occurrences"]
-                                    .as_array()
-                                    .map(|occurrences| {
-                                        occurrences
-                                            .iter()
-                                            .map(|occ| DuplicateOccurrence {
-                                                file: occ["file"]
-                                                    .as_str()
-                                                    .unwrap_or("")
-                                                    .to_string(),
-                                                start_line: occ["startLine"].as_u64().unwrap_or(0)
-                                                    as u32,
-                                                end_line: occ["endLine"].as_u64().unwrap_or(0)
-                                                    as u32,
-                                            })
-                                            .collect()
-                                    })
-                                    .unwrap_or_default(),
-                            })
-                            .collect();
-                    }
-                    duplicates_result.duplicate_blocks_omitted =
-                        d["duplicateBlocksOmitted"].as_u64().unwrap_or(0) as u32;
-                }
-                duplicates_result.status.clone_from(&output.status);
-            }
-            "loc" => {
-                if let Some(ref d) = details {
-                    loc_result.total_lines = d["totalLines"].as_u64().unwrap_or(0) as u32;
-                    loc_result.code_lines = d["codeLines"].as_u64().unwrap_or(0) as u32;
-                    loc_result.comment_lines = d["commentLines"].as_u64().unwrap_or(0) as u32;
-                    loc_result.blank_lines = d["blankLines"].as_u64().unwrap_or(0) as u32;
-                    loc_result.long_lines = d["longLines"].as_u64().unwrap_or(0) as u32;
-                    loc_result.max_line_length_found =
-                        d["maxLineLengthFound"].as_u64().unwrap_or(0) as usize;
-                    loc_result.max_line_length_allowed =
-                        d["maxLineLengthAllowed"].as_u64().unwrap_or(0) as usize;
-                    loc_result.files = d["files"].as_u64().unwrap_or(0) as u32;
-                    loc_result.files_with_long_lines =
-                        d["filesWithLongLines"].as_u64().unwrap_or(0) as u32;
-                    if let Some(arr) = d["longLineFiles"].as_array() {
-                        loc_result.long_line_files = arr
-                            .iter()
-                            .filter_map(|v| v.as_str().map(String::from))
-                            .collect();
-                    }
-                    if let Some(arr) = d["longLineDetails"].as_array() {
-                        loc_result.long_line_details = arr
-                            .iter()
-                            .map(|detail| LongLineDetail {
-                                file: detail["file"].as_str().unwrap_or("").to_string(),
-                                line: detail["line"].as_u64().unwrap_or(0) as u32,
-                                length: detail["length"].as_u64().unwrap_or(0) as usize,
-                                threshold: detail["threshold"].as_u64().unwrap_or(0) as usize,
-                            })
-                            .collect();
-                    }
-                    loc_result.long_line_details_omitted =
-                        d["longLineDetailsOmitted"].as_u64().unwrap_or(0) as u32;
-                }
-                loc_result.status.clone_from(&output.status);
-            }
-            "size" => {
-                if let Some(ref d) = details {
-                    size_result.files = d["files"].as_u64().unwrap_or(0) as u32;
-                    size_result.max_lines_per_file =
-                        d["maxLinesPerFile"].as_u64().unwrap_or(0) as u32;
-                    size_result.max_code_lines_per_file =
-                        d["maxCodeLinesPerFile"].as_u64().unwrap_or(0) as u32;
-                    size_result.max_lines_per_function =
-                        d["maxLinesPerFunction"].as_u64().unwrap_or(0) as u32;
-                    size_result.max_parameters_per_function =
-                        d["maxParametersPerFunction"].as_u64().unwrap_or(0) as u32;
-                    if let Some(arr) = d["violations"].as_array() {
-                        size_result.violations = arr
-                            .iter()
-                            .map(|v| crate::schema::SizeViolation {
-                                rule_id: v["ruleId"].as_str().unwrap_or("").to_string(),
-                                file: v["file"].as_str().unwrap_or("").to_string(),
-                                line: v["line"].as_u64().unwrap_or(0) as u32,
-                                function: v["function"].as_str().map(String::from),
-                                message: v["message"].as_str().unwrap_or("").to_string(),
-                                actual: v["actual"].as_u64().unwrap_or(0) as u32,
-                                threshold: v["threshold"].as_u64().unwrap_or(0) as u32,
-                                severity: v["severity"].as_str().unwrap_or("").to_string(),
-                            })
-                            .collect();
-                    }
-                }
-                size_result.status.clone_from(&output.status);
-            }
-            "complexity" => {
-                if let Some(ref d) = details {
-                    complexity_result.functions = d["functions"].as_u64().unwrap_or(0) as u32;
-                    complexity_result.max_cyclomatic_complexity =
-                        d["maxCyclomaticComplexity"].as_u64().unwrap_or(0) as u32;
-                    complexity_result.max_nesting_depth =
-                        d["maxNestingDepth"].as_u64().unwrap_or(0) as u32;
-                    complexity_result.complex_functions =
-                        d["complexFunctions"].as_u64().unwrap_or(0) as u32;
-                    if let Some(arr) = d["violations"].as_array() {
-                        complexity_result.violations = arr
-                            .iter()
-                            .map(|v| crate::schema::ComplexityViolation {
-                                rule_id: v["ruleId"].as_str().unwrap_or("").to_string(),
-                                file: v["file"].as_str().unwrap_or("").to_string(),
-                                line: v["line"].as_u64().unwrap_or(0) as u32,
-                                function: v["function"].as_str().map(String::from),
-                                message: v["message"].as_str().unwrap_or("").to_string(),
-                                actual: v["actual"].as_u64().unwrap_or(0) as u32,
-                                threshold: v["threshold"].as_u64().unwrap_or(0) as u32,
-                                severity: v["severity"].as_str().unwrap_or("").to_string(),
-                            })
-                            .collect();
-                    }
-                }
-                complexity_result.status.clone_from(&output.status);
-            }
-            _ => {}
+fn apply_collector_output(
+    c: &mut CollectorsSummary,
+    name: &str,
+    status: &CollectorStatus,
+    details: Option<&Value>,
+) {
+    match name {
+        "fmt" => c.fmt.status.clone_from(status),
+        "clippy" => apply_clippy(&mut c.clippy, status, details),
+        "tests" => apply_tests(&mut c.tests, status, details),
+        "coverage" => apply_coverage(&mut c.coverage, status, details),
+        "deny" => apply_deny(&mut c.deny, status, details),
+        "audit" => apply_audit(&mut c.audit, status, details),
+        "hack" => apply_hack(&mut c.hack, status, details),
+        "mutants" => apply_mutants(&mut c.mutants, status, details),
+        "duplicates" => apply_duplicates(&mut c.duplicates, status, details),
+        "loc" => apply_loc(&mut c.loc, status, details),
+        "size" => apply_size(&mut c.size, status, details),
+        "complexity" => apply_complexity(&mut c.complexity, status, details),
+        _ => {}
+    }
+}
+
+fn json_u32(val: &Value, key: &str) -> u32 {
+    val[key].as_u64().unwrap_or(0) as u32
+}
+
+fn json_string_vec(val: &Value, key: &str) -> Vec<String> {
+    val[key]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn apply_clippy(res: &mut ClippyResult, status: &CollectorStatus, details: Option<&Value>) {
+    if let Some(d) = details {
+        res.warning_count = json_u32(d, "warningCount");
+        if let Some(arr) = d["details"].as_array() {
+            res.details = arr
+                .iter()
+                .map(|v| ClippyLint {
+                    code: v["code"].as_str().unwrap_or("").to_string(),
+                    message: v["message"].as_str().unwrap_or("").to_string(),
+                    file: v["file"].as_str().map(String::from),
+                    line: v["line"].as_u64().map(|n| n as u32),
+                })
+                .collect();
         }
     }
+    res.status.clone_from(status);
+}
 
-    MetricsSummary {
-        schema_version: "1".to_string(),
-        generated_at: crate::util::chrono_now(),
-        rustquty_version: env!("CARGO_PKG_VERSION").to_string(),
-        project: ProjectInfo {
-            name: project_name.to_string(),
-            rust_edition: rust_edition.to_string(),
-            workspace_root: workspace_root.to_string(),
-        },
-        collectors: crate::schema::CollectorsSummary {
-            fmt: fmt_result,
-            clippy: clippy_result,
-            tests: test_result,
-            coverage: coverage_result,
-            deny: deny_result,
-            audit: audit_result,
-            hack: hack_result,
-            mutants: mutants_result,
-            duplicates: duplicates_result,
-            loc: loc_result,
-            size: size_result,
-            complexity: complexity_result,
-        },
+fn apply_tests(res: &mut TestResult, status: &CollectorStatus, details: Option<&Value>) {
+    if let Some(d) = details {
+        res.passed = json_u32(d, "passed");
+        res.failed = json_u32(d, "failed");
+        res.ignored = json_u32(d, "ignored");
+        res.runner = d["runner"].as_str().map(String::from);
     }
+    res.status.clone_from(status);
+}
+
+fn apply_coverage(res: &mut CoverageResult, status: &CollectorStatus, details: Option<&Value>) {
+    if let Some(d) = details {
+        res.line_percent = d["linePercent"].as_f64().unwrap_or(0.0);
+    }
+    res.status.clone_from(status);
+}
+
+fn apply_deny(res: &mut DenyResult, status: &CollectorStatus, details: Option<&Value>) {
+    if let Some(d) = details {
+        res.banned_count = json_u32(d, "bannedCount");
+        res.license_violations = json_u32(d, "licenseViolations");
+    }
+    res.status.clone_from(status);
+}
+
+fn apply_audit(res: &mut AuditResult, status: &CollectorStatus, details: Option<&Value>) {
+    if let Some(d) = details {
+        res.vulnerability_count = json_u32(d, "vulnerabilityCount");
+        res.critical_count = json_u32(d, "criticalCount");
+    }
+    res.status.clone_from(status);
+}
+
+fn apply_hack(res: &mut HackResult, status: &CollectorStatus, details: Option<&Value>) {
+    if let Some(d) = details {
+        res.feature_combinations_tested = json_u32(d, "featureCombinationsTested");
+    }
+    res.status.clone_from(status);
+}
+
+fn apply_mutants(res: &mut MutantsResult, status: &CollectorStatus, details: Option<&Value>) {
+    if let Some(d) = details {
+        res.mutation_score = d["mutationScore"].as_f64().unwrap_or(0.0);
+        res.caught = json_u32(d, "caught");
+        res.missed = json_u32(d, "missed");
+    }
+    res.status.clone_from(status);
+}
+
+fn apply_duplicates(res: &mut DuplicatesResult, status: &CollectorStatus, details: Option<&Value>) {
+    if let Some(d) = details {
+        res.total_lines = json_u32(d, "totalLines");
+        res.duplicate_lines = json_u32(d, "duplicateLines");
+        res.files_with_duplicates = json_u32(d, "filesWithDuplicates");
+        res.duplicate_files = json_string_vec(d, "duplicateFiles");
+        res.duplicate_blocks = parse_duplicate_blocks(&d["duplicateBlocks"]);
+        res.duplicate_blocks_omitted = json_u32(d, "duplicateBlocksOmitted");
+    }
+    res.status.clone_from(status);
+}
+
+fn parse_duplicate_blocks(val: &Value) -> Vec<DuplicateBlock> {
+    let Some(arr) = val.as_array() else {
+        return Vec::new();
+    };
+    arr.iter()
+        .map(|block| DuplicateBlock {
+            lines: json_u32(block, "lines"),
+            tokens: json_u32(block, "tokens"),
+            occurrences: block["occurrences"]
+                .as_array()
+                .map(|items| {
+                    items
+                        .iter()
+                        .map(|occ| DuplicateOccurrence {
+                            file: occ["file"].as_str().unwrap_or("").to_string(),
+                            start_line: json_u32(occ, "startLine"),
+                            end_line: json_u32(occ, "endLine"),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+        })
+        .collect()
+}
+
+fn apply_loc(res: &mut LocResult, status: &CollectorStatus, details: Option<&Value>) {
+    if let Some(d) = details {
+        res.total_lines = json_u32(d, "totalLines");
+        res.code_lines = json_u32(d, "codeLines");
+        res.comment_lines = json_u32(d, "commentLines");
+        res.blank_lines = json_u32(d, "blankLines");
+        res.long_lines = json_u32(d, "longLines");
+        res.max_line_length_found = d["maxLineLengthFound"].as_u64().unwrap_or(0) as usize;
+        res.max_line_length_allowed = d["maxLineLengthAllowed"].as_u64().unwrap_or(0) as usize;
+        res.files = json_u32(d, "files");
+        res.files_with_long_lines = json_u32(d, "filesWithLongLines");
+        res.long_line_files = json_string_vec(d, "longLineFiles");
+        res.long_line_details = parse_long_line_details(&d["longLineDetails"]);
+        res.long_line_details_omitted = json_u32(d, "longLineDetailsOmitted");
+    }
+    res.status.clone_from(status);
+}
+
+fn parse_long_line_details(val: &Value) -> Vec<LongLineDetail> {
+    let Some(arr) = val.as_array() else {
+        return Vec::new();
+    };
+    arr.iter()
+        .map(|detail| LongLineDetail {
+            file: detail["file"].as_str().unwrap_or("").to_string(),
+            line: json_u32(detail, "line"),
+            length: detail["length"].as_u64().unwrap_or(0) as usize,
+            threshold: detail["threshold"].as_u64().unwrap_or(0) as usize,
+        })
+        .collect()
+}
+
+fn parse_rule_violations<T>(val: &Value, build: impl Fn(&Value) -> T) -> Vec<T> {
+    val.as_array()
+        .map(|arr| arr.iter().map(build).collect())
+        .unwrap_or_default()
+}
+
+fn apply_size(res: &mut SizeResult, status: &CollectorStatus, details: Option<&Value>) {
+    if let Some(d) = details {
+        res.files = json_u32(d, "files");
+        res.max_lines_per_file = json_u32(d, "maxLinesPerFile");
+        res.max_code_lines_per_file = json_u32(d, "maxCodeLinesPerFile");
+        res.max_lines_per_function = json_u32(d, "maxLinesPerFunction");
+        res.max_parameters_per_function = json_u32(d, "maxParametersPerFunction");
+        res.violations = parse_rule_violations(&d["violations"], |v| SizeViolation {
+            rule_id: v["ruleId"].as_str().unwrap_or("").to_string(),
+            file: v["file"].as_str().unwrap_or("").to_string(),
+            line: json_u32(v, "line"),
+            function: v["function"].as_str().map(String::from),
+            message: v["message"].as_str().unwrap_or("").to_string(),
+            actual: json_u32(v, "actual"),
+            threshold: json_u32(v, "threshold"),
+            severity: v["severity"].as_str().unwrap_or("").to_string(),
+        });
+    }
+    res.status.clone_from(status);
+}
+
+fn apply_complexity(res: &mut ComplexityResult, status: &CollectorStatus, details: Option<&Value>) {
+    if let Some(d) = details {
+        res.functions = json_u32(d, "functions");
+        res.max_cyclomatic_complexity = json_u32(d, "maxCyclomaticComplexity");
+        res.max_nesting_depth = json_u32(d, "maxNestingDepth");
+        res.complex_functions = json_u32(d, "complexFunctions");
+        res.violations = parse_rule_violations(&d["violations"], |v| ComplexityViolation {
+            rule_id: v["ruleId"].as_str().unwrap_or("").to_string(),
+            file: v["file"].as_str().unwrap_or("").to_string(),
+            line: json_u32(v, "line"),
+            function: v["function"].as_str().map(String::from),
+            message: v["message"].as_str().unwrap_or("").to_string(),
+            actual: json_u32(v, "actual"),
+            threshold: json_u32(v, "threshold"),
+            severity: v["severity"].as_str().unwrap_or("").to_string(),
+        });
+    }
+    res.status.clone_from(status);
 }
 
 /// Execute collectors and assemble results into a MetricsSummary.
@@ -569,7 +605,7 @@ mod collector_tests {
     }
 
     #[test]
-    fn test_assemble_results_preserves_loc_and_duplicate_detail_fields() {
+    fn test_assemble_results_preserves_loc_duplicate_and_mutants_fields() {
         let duplicates = CollectorOutput {
             status: CollectorStatus::Fail,
             duration_ms: 1,
@@ -613,9 +649,24 @@ mod collector_tests {
             .to_string(),
             stderr: String::new(),
         };
+        let mutants = CollectorOutput {
+            status: CollectorStatus::Pass,
+            duration_ms: 1,
+            stdout: serde_json::json!({
+                "mutationScore": 0.85,
+                "caught": 17,
+                "missed": 3
+            })
+            .to_string(),
+            stderr: String::new(),
+        };
 
         let summary = assemble_results(
-            &[("duplicates", duplicates), ("loc", loc)],
+            &[
+                ("duplicates", duplicates),
+                ("loc", loc),
+                ("mutants", mutants),
+            ],
             "project",
             "2024",
             "/tmp/project",
@@ -629,5 +680,8 @@ mod collector_tests {
         assert_eq!(summary.collectors.loc.long_line_files, vec!["src/a.rs"]);
         assert_eq!(summary.collectors.loc.long_line_details.len(), 1);
         assert_eq!(summary.collectors.loc.long_line_details_omitted, 1);
+        assert!((summary.collectors.mutants.mutation_score - 0.85).abs() < f64::EPSILON);
+        assert_eq!(summary.collectors.mutants.caught, 17);
+        assert_eq!(summary.collectors.mutants.missed, 3);
     }
 }

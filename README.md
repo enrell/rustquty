@@ -188,7 +188,7 @@ Baselines made with earlier versions may reflect ignored dependencies, build out
 
 ## GitHub Actions
 
-Add to your workflow:
+Add to your workflow (see [`.github/workflows/ci.yml`](.github/workflows/ci.yml) in this repository):
 
 ```yaml
 jobs:
@@ -200,16 +200,10 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - name: Install rustquty
+        run: cargo install rustquty --locked
       - name: Run rustquty
-        uses: ./.github/actions/rustquty
-        with:
-          profile: full
-```
-
-Or use the composite action from this repository:
-
-```yaml
-- uses: rustquty/rustquty/.github/actions/rustquty@main
+        run: rustquty --profile full --verbose qa
 ```
 
 ## Available Collectors

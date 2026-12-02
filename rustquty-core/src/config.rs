@@ -1,5 +1,6 @@
 //! Configuration file parsing (`rustquty.toml`).
 
+use crate::context::CollectorName;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -60,15 +61,53 @@ impl Default for ConfigProfile {
 #[serde(rename_all = "kebab-case")]
 pub struct ConfigCollectors {
     #[serde(default)]
-    pub mutants: Option<bool>,
+    pub fmt: Option<bool>,
     #[serde(default)]
-    pub hack: Option<bool>,
+    pub clippy: Option<bool>,
+    #[serde(default)]
+    pub tests: Option<bool>,
     #[serde(default)]
     pub coverage: Option<bool>,
     #[serde(default)]
     pub deny: Option<bool>,
     #[serde(default)]
     pub audit: Option<bool>,
+    #[serde(default)]
+    pub hack: Option<bool>,
+    #[serde(default)]
+    pub mutants: Option<bool>,
+    #[serde(default)]
+    pub duplicates: Option<bool>,
+    #[serde(default)]
+    pub loc: Option<bool>,
+    #[serde(default)]
+    pub size: Option<bool>,
+    #[serde(default)]
+    pub complexity: Option<bool>,
+}
+
+impl ConfigCollectors {
+    /// Return collectors explicitly set to `false` in `[collectors]`.
+    pub fn disabled_collectors(&self) -> Vec<CollectorName> {
+        let flags = [
+            (self.fmt, CollectorName::Fmt),
+            (self.clippy, CollectorName::Clippy),
+            (self.tests, CollectorName::Tests),
+            (self.coverage, CollectorName::Coverage),
+            (self.deny, CollectorName::Deny),
+            (self.audit, CollectorName::Audit),
+            (self.hack, CollectorName::Hack),
+            (self.mutants, CollectorName::Mutants),
+            (self.duplicates, CollectorName::Duplicates),
+            (self.loc, CollectorName::Loc),
+            (self.size, CollectorName::Size),
+            (self.complexity, CollectorName::Complexity),
+        ];
+        flags
+            .into_iter()
+            .filter_map(|(enabled, name)| (enabled == Some(false)).then_some(name))
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
@@ -86,15 +125,16 @@ pub struct ConfigGate {
     pub defaults: Option<ConfigGateDefaults>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "kebab-case")]
 pub struct ConfigGateCoverage {
-    #[serde(default)]
+    #[serde(default, alias = "min_line_percent")]
     pub min_line_percent: Option<f64>,
 }
 
 /// Absolute thresholds based on industry standards (SonarQube, ESLint, DeepSource).
 /// When present, these override the ratchet model for the specified metrics.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "kebab-case")]
 pub struct ConfigGateDefaults {
     /// Maximum cyclomatic complexity per function (SonarQube default: 15, DeepSource: 10).
@@ -134,16 +174,16 @@ pub struct ConfigGateDefaults {
 #[serde(rename_all = "kebab-case")]
 pub struct SizeConfig {
     /// Maximum total lines per file.
-    #[serde(default)]
+    #[serde(default, alias = "max_lines_per_file")]
     pub max_lines_per_file: Option<u32>,
     /// Maximum code lines per file (non-comment, non-blank).
-    #[serde(default)]
+    #[serde(default, alias = "max_code_lines_per_file")]
     pub max_code_lines_per_file: Option<u32>,
     /// Maximum lines per function.
-    #[serde(default)]
+    #[serde(default, alias = "max_lines_per_function")]
     pub max_lines_per_function: Option<u32>,
     /// Maximum parameters per function.
-    #[serde(default)]
+    #[serde(default, alias = "max_parameters_per_function")]
     pub max_parameters_per_function: Option<u32>,
 }
 
@@ -152,10 +192,10 @@ pub struct SizeConfig {
 #[serde(rename_all = "kebab-case")]
 pub struct ComplexityConfig {
     /// Maximum cyclomatic complexity per function.
-    #[serde(default)]
+    #[serde(default, alias = "max_cyclomatic_per_function")]
     pub max_cyclomatic_per_function: Option<u32>,
     /// Maximum nesting depth per function.
-    #[serde(default)]
+    #[serde(default, alias = "max_nesting_depth")]
     pub max_nesting_depth: Option<u32>,
 }
 
@@ -164,7 +204,7 @@ pub struct ComplexityConfig {
 #[serde(rename_all = "kebab-case")]
 pub struct LocConfig {
     /// Maximum line length in characters.
-    #[serde(default)]
+    #[serde(default, alias = "max_line_length")]
     pub max_line_length: Option<usize>,
 }
 
@@ -198,23 +238,54 @@ default = "deep"
 
 [collectors]
 mutants = false
+deny = false
 
 [gate.coverage]
-min_line_percent = 80.0
+min-line-percent = 80.0
+
+[gate.size]
+max-lines-per-file = 500
 
 [output]
 dir = "quality"
 "#;
 
     #[test]
-    fn test_parse_config() {
+    fn test_parse_config_kebab_case() {
         let config: Config = toml::from_str(EXAMPLE_CONFIG).unwrap();
         assert_eq!(config.profile.default, "deep");
-        assert_eq!(config.collectors.mutants, Some(false));
+        assert_eq!(
+            config.collectors.disabled_collectors(),
+            vec![CollectorName::Deny, CollectorName::Mutants]
+        );
         assert_eq!(
             config.gate.coverage.as_ref().unwrap().min_line_percent,
             Some(80.0)
         );
+        assert_eq!(
+            config.gate.size.as_ref().unwrap().max_lines_per_file,
+            Some(500)
+        );
         assert_eq!(config.output.dir.as_deref(), Some("quality"));
+    }
+
+    #[test]
+    fn test_parse_config_snake_case_aliases() {
+        let toml = r#"
+[gate.coverage]
+min_line_percent = 75.5
+
+[gate.size]
+max_lines_per_file = 600
+max_parameters_per_function = 5
+"#;
+        let config: Config = toml::from_str(toml).unwrap();
+        assert_eq!(
+            config.gate.coverage.as_ref().unwrap().min_line_percent,
+            Some(75.5)
+        );
+        let size = config.gate.size.as_ref().unwrap();
+        assert_eq!(size.max_lines_per_file, Some(600));
+        assert_eq!(size.max_parameters_per_function, Some(5));
     }
 }

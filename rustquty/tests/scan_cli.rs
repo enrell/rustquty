@@ -38,7 +38,12 @@ fn list_files_resolves_config_and_output_override_without_writing_reports() {
     write(
         &project,
         "rustquty.toml",
-        "[scan]\ninclude = [\"src/**\", \"reports/**\", \"override/**\"]\nexclude = [\"**/generated_*.rs\"]\n[output]\ndir = \"reports\"\n",
+        concat!(
+            "[scan]\n",
+            "include = [\"src/**\", \"reports/**\", \"override/**\"]\n",
+            "exclude = [\"**/generated_*.rs\"]\n",
+            "[output]\ndir = \"reports\"\n"
+        ),
     );
     for file in [
         "src/z.rs",
@@ -132,14 +137,14 @@ fn empty_scope_and_invalid_config_have_explicit_exit_codes() {
     assert!(String::from_utf8_lossy(&missing.stderr).contains("cannot resolve project directory"));
 }
 
-#[test]
-fn human_limits_preserve_complete_metrics_and_gate_exit_codes() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
+fn setup_diagnostics_fixture(root: &Path) {
     write(
         root,
         "rustquty.toml",
-        "[output]\nmax-diagnostics = 2\n[gate.defaults]\nmax-lines-per-file = 1\nmax-line-length = 12\n",
+        concat!(
+            "[output]\nmax-diagnostics = 2\n",
+            "[gate.defaults]\nmax-lines-per-file = 1\nmax-line-length = 12\n"
+        ),
     );
     let source = format!(
         "pub fn fixture() {{\n{}}}\n{}",
@@ -149,6 +154,13 @@ fn human_limits_preserve_complete_metrics_and_gate_exit_codes() {
     for path in ["src/z.rs", "src/a.rs", "src/m.rs"] {
         write(root, path, &source);
     }
+}
+
+#[test]
+fn human_limits_preserve_complete_metrics_and_gate_exit_codes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    setup_diagnostics_fixture(root);
 
     let collect = run(root, &["--json", "--max-diagnostics", "1", "collect"]);
     assert_code(&collect, 0);
@@ -173,6 +185,7 @@ fn human_limits_preserve_complete_metrics_and_gate_exit_codes() {
     let baseline_path = root.join("quality/baseline.json");
     let baseline = fs::read(&baseline_path).unwrap();
     assert_code(&run(root, &["init-baseline"]), 2);
+
     let limited = run(root, &["qa", "--verbose"]);
     assert_code(&limited, 1);
     assert_eq!(fs::read(&baseline_path).unwrap(), baseline);
@@ -214,4 +227,54 @@ fn human_limits_preserve_complete_metrics_and_gate_exit_codes() {
         serde_json::from_slice(&fs::read(root.join("quality/metricsSummary.json")).unwrap())
             .unwrap();
     assert_eq!(summary["collectors"], metrics["collectors"]);
+}
+
+#[test]
+fn init_profile_collectors_and_section_gates_from_toml_take_effect() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "src/lib.rs",
+        "pub fn a() {\n    let x = 1;\n    let _ = x;\n}\n",
+    );
+
+    // `rustquty init` must actually write a valid baseline.json
+    let init = run(root, &["init"]);
+    assert_code(&init, 0);
+    let baseline_path = root.join("quality/baseline.json");
+    assert!(baseline_path.is_file());
+    let baseline: Value =
+        serde_json::from_str(&fs::read_to_string(&baseline_path).unwrap()).unwrap();
+    assert_eq!(baseline["schemaVersion"], "1");
+
+    // `[profile].default = "fast"` is honored when `--profile` is omitted
+    write(root, "rustquty.toml", "[profile]\ndefault = \"fast\"\n");
+    let fast_collect = run(root, &["--json", "collect"]);
+    assert_code(&fast_collect, 0);
+    let fast_metrics: Value = serde_json::from_slice(&fast_collect.stdout).unwrap();
+    assert_eq!(fast_metrics["collectors"]["loc"]["status"], "skipped");
+
+    // `[collectors]` disables collectors and `[gate.size]` fails the gate without `[gate.defaults]`
+    write(
+        root,
+        "rustquty.toml",
+        "[collectors]\nduplicates = false\n[gate.size]\nmax-lines-per-file = 2\n",
+    );
+    let collect = run(root, &["--json", "collect"]);
+    assert_code(&collect, 0);
+    let metrics: Value = serde_json::from_slice(&collect.stdout).unwrap();
+    assert_eq!(metrics["collectors"]["duplicates"]["status"], "skipped");
+    assert_eq!(metrics["collectors"]["size"]["status"], "fail");
+
+    let gate = run(root, &["--json", "gate"]);
+    assert_code(&gate, 1);
+    let report: Value = serde_json::from_slice(&gate.stdout).unwrap();
+    assert!(
+        report["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v["collector"] == "size")
+    );
 }

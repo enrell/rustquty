@@ -11,12 +11,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Configure native source scope with `[scan]` and inspect the sorted paths with `--list-files` or `--json --list-files`.
 - Set a per-collector verbose diagnostic limit with `[output].max-diagnostics` or `--max-diagnostics`.
+- GitHub Actions CI workflow (`.github/workflows/ci.yml`) running `rustfmt`, `clippy`, workspace tests, and `rustdoc`.
 
 ### Changed
 
 - LOC, size, complexity, and duplication share one Gitignore-aware source list. Traversal failures and empty native scans return an execution error.
 - Size and complexity diagnostics include project-relative paths. Long-line and duplicate block details are fully retained in JSON.
 - The CLI uses the configured report directory and excludes it from native discovery when it is inside the project.
+- `BaselineWriter::update` diffs all 12 collector thresholds instead of only the first 4, and all written JSON reports are newline-terminated.
+- Cleaned up dependencies and build config (removed unused `rayon` in CLI, unused `quote` and no-op `build.rs` files, moved `tempfile` to `[dev-dependencies]`, fixed `rust-toolchain.toml` and `release.toml`).
+
+### Fixed
+
+- **External collectors**:
+  - `clippy`: Parses Cargo's `compiler-message` JSON wrapper and primary spans instead of flat top-level fields, and fails when warnings are present even if `cargo clippy` exits 0.
+  - `tests`: Fixes `cargo nextest run` invocation and summary parsing, sums `cargo test` results across all test binaries instead of overwriting, and marks non-zero exit without test failures as `Error`.
+  - `deny`: Invokes `cargo deny --format json check` (global `--format` flag) and parses NDJSON summary/diagnostics from stderr.
+  - `coverage`: Parses `cargo llvm-cov --json` output under `data[0].totals.lines.percent`.
+  - `audit`: Invokes `cargo audit --json`, reads `vulnerabilities.count` instead of treating boolean `found` as a number, and reports `Error` on command failure.
+  - `mutants`: Emits JSON output and propagates `mutationScore`, `caught`, and `missed` into `metricsSummary.json`.
+- **Gate status handling**: Respects `CollectorStatus::Skipped` (never fails missing/disabled collectors against absolute thresholds) and `CollectorStatus::Error` (fails the gate) across all 12 collectors.
+- **Configuration & CLI**:
+  - Honors `[profile].default` when `--profile` is omitted, applies `[collectors]` toggles, and merges `[gate.coverage]`, `[gate.size]`, `[gate.complexity]`, and `[gate.loc]` with `[gate.defaults]`.
+  - Standardizes `kebab-case` keys with `snake_case` aliases across TOML gate sections and fixes `rustquty.toml.example`.
+  - `rustquty init` now writes a valid skeleton `baseline.json` file.
+- **Native collectors**:
+  - `complexity`: Fixes `&&`/`||` binary operator counting, adds `match` nesting/guard handling, and inspects inline `mod` blocks and `trait` default methods.
+  - `size`: Inspects inline `mod` blocks and `trait` default methods.
+  - `loc`: Measures line length in Unicode characters (`chars().count()`) instead of UTF-8 byte length.
+- **Documentation**: Fixes rustdoc unclosed HTML tag warning in `rustquty/src/main.rs` and updates outdated GitHub Actions instructions in `README.md`.
 
 ## [0.4.3] - 2026-06-28
 

@@ -22,25 +22,59 @@ pub fn discover_rust_sources(ctx: &Context, config: &ConfigScan) -> Result<Vec<P
 
     let include = compile_globs("include", &config.include)?;
     let exclude = compile_globs("exclude", &config.exclude)?;
+    let excluded_dirs = compile_excluded_dirs(&config.exclude)?;
+    let output = resolve_output_dir(&root.join(&ctx.output_dir))?;
+    let output = output
+        .strip_prefix(&root)
+        .ok()
+        .filter(|path| !path.as_os_str().is_empty())
+        .map(Path::to_path_buf);
+
+    let walker = build_walker(&root, config, include, exclude, excluded_dirs, output);
+    let mut sources = Vec::new();
+    for entry in walker.build() {
+        let entry =
+            entry.with_context(|| format!("source discovery failed in {}", root.display()))?;
+        if let Some(error) = entry.error() {
+            bail!(
+                "source discovery failed in {}: {error}",
+                entry.path().display()
+            );
+        }
+        if entry.file_type().is_some_and(|kind| kind.is_file()) {
+            sources.push(entry.path().strip_prefix(&root)?.to_path_buf());
+        }
+    }
+    sources.sort_unstable_by(|a, b| a.as_os_str().cmp(b.as_os_str()));
+    sources.dedup();
+    Ok(sources)
+}
+
+fn compile_excluded_dirs(patterns: &[String]) -> Result<GlobSet> {
     // `dir/**` matches descendants. Match `dir` itself to prune the subtree.
     let mut excluded_dirs = GlobSetBuilder::new();
-    for pattern in &config.exclude {
+    for pattern in patterns {
         if let Some(dir) = pattern.strip_suffix("/**")
             && let Ok(glob) = build_glob(dir)
         {
             excluded_dirs.add(glob);
         }
     }
-    let excluded_dirs = excluded_dirs.build()?;
-    let output = resolve_output_dir(&root.join(&ctx.output_dir))?;
-    let output = output
-        .strip_prefix(&root)
-        .ok()
-        .filter(|path| !path.as_os_str().is_empty());
+    Ok(excluded_dirs.build()?)
+}
+
+fn build_walker(
+    root: &Path,
+    config: &ConfigScan,
+    include: GlobSet,
+    exclude: GlobSet,
+    excluded_dirs: GlobSet,
+    output: Option<PathBuf>,
+) -> WalkBuilder {
     let in_git_repo =
         config.respect_gitignore && root.ancestors().any(|dir| dir.join(".git").exists());
 
-    let mut walker = WalkBuilder::new(&root);
+    let mut walker = WalkBuilder::new(root);
     walker
         .standard_filters(false)
         .git_ignore(config.respect_gitignore)
@@ -49,8 +83,7 @@ pub fn discover_rust_sources(ctx: &Context, config: &ConfigScan) -> Result<Vec<P
         .require_git(in_git_repo)
         .follow_links(false);
 
-    let scan_root = root.clone();
-    let output = output.map(Path::to_path_buf);
+    let scan_root = root.to_path_buf();
     walker.filter_entry(move |entry| {
         let path = entry
             .path()
@@ -72,24 +105,7 @@ pub fn discover_rust_sources(ctx: &Context, config: &ConfigScan) -> Result<Vec<P
             && !exclude.is_match(path)
             && (include.is_empty() || include.is_match(path))
     });
-
-    let mut sources = Vec::new();
-    for entry in walker.build() {
-        let entry =
-            entry.with_context(|| format!("source discovery failed in {}", root.display()))?;
-        if let Some(error) = entry.error() {
-            bail!(
-                "source discovery failed in {}: {error}",
-                entry.path().display()
-            );
-        }
-        if entry.file_type().is_some_and(|kind| kind.is_file()) {
-            sources.push(entry.path().strip_prefix(&root)?.to_path_buf());
-        }
-    }
-    sources.sort_unstable_by(|a, b| a.as_os_str().cmp(b.as_os_str()));
-    sources.dedup();
-    Ok(sources)
+    walker
 }
 
 pub(crate) fn validate_scan_config(config: &ConfigScan) -> Result<()> {

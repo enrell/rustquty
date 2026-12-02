@@ -12,8 +12,8 @@ impl TestCollector {
     }
 
     pub fn runner_name(&self) -> &'static str {
-        if Command::new("cargo-nextest")
-            .arg("--version")
+        if Command::new("cargo")
+            .args(["nextest", "--version"])
             .output()
             .map(|o| o.status.success())
             .unwrap_or(false)
@@ -25,36 +25,71 @@ impl TestCollector {
     }
 
     fn parse_test_output(&self, stdout: &str, stderr: &str) -> (u32, u32, u32) {
-        // Simple heuristic: parse "test result: ok. X passed; Y failed; Z ignored"
-        let combined = format!("{}\n{}", stdout, stderr);
-        let mut passed = 0u32;
-        let mut failed = 0u32;
-        let mut ignored = 0u32;
-
-        for line in combined.lines() {
-            if line.contains("test result:") {
-                let parts: Vec<&str> = line.split(';').collect();
-                for part in parts {
-                    let part = part.trim();
-                    if part.contains("passed")
-                        && let Some(n) = part.split_whitespace().find(|w| w.parse::<u32>().is_ok())
-                    {
-                        passed = n.parse().unwrap_or(0);
-                    } else if part.contains("failed")
-                        && let Some(n) = part.split_whitespace().find(|w| w.parse::<u32>().is_ok())
-                    {
-                        failed = n.parse().unwrap_or(0);
-                    } else if part.contains("ignored")
-                        && let Some(n) = part.split_whitespace().find(|w| w.parse::<u32>().is_ok())
-                    {
-                        ignored = n.parse().unwrap_or(0);
-                    }
-                }
-            }
+        let combined = format!("{stdout}\n{stderr}");
+        if let Some(counts) = parse_nextest_summary(&combined) {
+            return counts;
         }
-
-        (passed, failed, ignored)
+        parse_cargo_test_results(&combined)
     }
+}
+
+fn parse_cargo_test_results(output: &str) -> (u32, u32, u32) {
+    let mut passed = 0u32;
+    let mut failed = 0u32;
+    let mut ignored = 0u32;
+
+    for line in output.lines().filter(|l| l.contains("test result:")) {
+        for part in line.split(';') {
+            let Some(n) = extract_number_before_label(part, "passed") else {
+                if let Some(n) = extract_number_before_label(part, "failed") {
+                    failed += n;
+                } else if let Some(n) = extract_number_before_label(part, "ignored") {
+                    ignored += n;
+                }
+                continue;
+            };
+            passed += n;
+        }
+    }
+
+    (passed, failed, ignored)
+}
+
+fn parse_nextest_summary(output: &str) -> Option<(u32, u32, u32)> {
+    let summary_line = output
+        .lines()
+        .rev()
+        .find(|line| line.trim_start().starts_with("Summary [") && line.contains("tests run:"))?;
+
+    let (_, details) = summary_line.split_once("tests run:")?;
+    let mut passed = 0u32;
+    let mut failed = 0u32;
+    let mut skipped = 0u32;
+
+    for segment in details.split(',') {
+        if let Some(n) = extract_number_before_label(segment, "passed") {
+            passed += n;
+        } else if let Some(n) = extract_number_before_label(segment, "failed") {
+            failed += n;
+        } else if let Some(n) = extract_number_before_label(segment, "skipped") {
+            skipped += n;
+        }
+    }
+
+    Some((passed, failed, skipped))
+}
+
+fn extract_number_before_label(segment: &str, label: &str) -> Option<u32> {
+    let tokens: Vec<&str> = segment.split_whitespace().collect();
+    for pair in tokens.windows(2) {
+        let word = pair[1].trim_matches(|c: char| !c.is_ascii_alphabetic());
+        if word == label
+            && let Ok(n) = pair[0].parse::<u32>()
+        {
+            return Some(n);
+        }
+    }
+    None
 }
 
 impl Collector for TestCollector {
@@ -76,12 +111,12 @@ impl Collector for TestCollector {
 
         let output = if runner == "nextest" {
             Command::new("cargo")
-                .args(["nextest", "run", "--message-format=json"])
+                .args(["nextest", "run", "--no-fail-fast"])
                 .current_dir(&ctx.workspace_root)
                 .output()
         } else {
             Command::new("cargo")
-                .args(["test", "--message-format=json"])
+                .args(["test", "--no-fail-fast"])
                 .current_dir(&ctx.workspace_root)
                 .output()
         };
@@ -94,6 +129,8 @@ impl Collector for TestCollector {
         let (passed, failed, ignored) = self.parse_test_output(&raw_stdout, &raw_stderr);
         let status = if failed > 0 {
             crate::schema::CollectorStatus::Fail
+        } else if !output.status.success() {
+            crate::schema::CollectorStatus::Error
         } else {
             crate::schema::CollectorStatus::Pass
         };
@@ -105,16 +142,18 @@ impl Collector for TestCollector {
             "runner": runner,
         });
 
-        let mut result = CollectorOutput {
+        let stderr = if runner == "nextest" {
+            format!("[runner: nextest] {raw_stderr}")
+        } else {
+            raw_stderr
+        };
+
+        Ok(CollectorOutput {
             status,
             duration_ms,
             stdout: serde_json::to_string(&details).unwrap_or_default(),
-            stderr: raw_stderr,
-        };
-        if runner == "nextest" {
-            result.stderr = format!("[runner: nextest] {}", result.stderr);
-        }
-        Ok(result)
+            stderr,
+        })
     }
 }
 
@@ -140,13 +179,26 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_test_output_with_rustc_output() {
+    fn test_parse_test_output_sums_multiple_binaries() {
         let collector = TestCollector::new();
-        // Simulate rustc output format
-        let output = "test result: ok. 42 passed; 0 failed; 0 ignored";
+        let output = concat!(
+            "test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n",
+            "test result: FAILED. 122 passed; 1 failed; 2 ignored; 0 measured; 0 filtered out\n",
+            "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n"
+        );
         let (passed, failed, ignored) = collector.parse_test_output(output, "");
-        assert_eq!(passed, 42);
-        assert_eq!(failed, 0);
-        assert_eq!(ignored, 0);
+        assert_eq!(passed, 125);
+        assert_eq!(failed, 1);
+        assert_eq!(ignored, 2);
+    }
+
+    #[test]
+    fn test_parse_nextest_summary_pass_and_fail() {
+        let collector = TestCollector::new();
+        let pass = "     Summary [   0.098s] 126 tests run: 126 passed, 2 skipped\n";
+        assert_eq!(collector.parse_test_output("", pass), (126, 0, 2));
+
+        let fail = "     Summary [   0.150s] 10 tests run: 8 passed, 2 failed, 1 skipped\n";
+        assert_eq!(collector.parse_test_output("", fail), (8, 2, 1));
     }
 }

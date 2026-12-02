@@ -2,8 +2,15 @@ use rustquty_core::schema::MetricsSummary;
 use std::path::Path;
 
 pub fn print(metrics: &MetricsSummary, limit: usize, report_path: &Path) {
-    let collectors = &metrics.collectors;
-    let clippy = &collectors.clippy;
+    print_clippy(metrics, limit);
+    print_size_and_complexity(metrics, limit);
+    print_loc(metrics, limit);
+    print_duplicates(metrics, limit);
+    println!("\nFull metrics report: {}", report_path.display());
+}
+
+fn print_clippy(metrics: &MetricsSummary, limit: usize) {
+    let clippy = &metrics.collectors.clippy;
     print_bounded(
         "Clippy diagnostics",
         clippy.warning_count as usize,
@@ -20,8 +27,10 @@ pub fn print(metrics: &MetricsSummary, limit: usize, report_path: &Path) {
             }
         },
     );
+}
 
-    let size = &collectors.size.violations;
+fn print_size_and_complexity(metrics: &MetricsSummary, limit: usize) {
+    let size = &metrics.collectors.size.violations;
     print_bounded(
         "Size violations",
         size.len(),
@@ -34,7 +43,8 @@ pub fn print(metrics: &MetricsSummary, limit: usize, report_path: &Path) {
             )
         },
     );
-    let complexity = &collectors.complexity.violations;
+
+    let complexity = &metrics.collectors.complexity.violations;
     print_bounded(
         "Complexity violations",
         complexity.len(),
@@ -47,7 +57,10 @@ pub fn print(metrics: &MetricsSummary, limit: usize, report_path: &Path) {
             )
         },
     );
-    let loc = &collectors.loc;
+}
+
+fn print_loc(metrics: &MetricsSummary, limit: usize) {
+    let loc = &metrics.collectors.loc;
     print_bounded(
         "Long lines",
         loc.long_lines as usize,
@@ -60,45 +73,47 @@ pub fn print(metrics: &MetricsSummary, limit: usize, report_path: &Path) {
             )
         },
     );
+}
 
-    let duplicates = &collectors.duplicates;
-    if duplicates.duplicate_lines > 0 {
-        println!(
-            "\nDuplicates: {} lines across {} files",
-            duplicates.duplicate_lines, duplicates.files_with_duplicates
-        );
-        let blocks = &duplicates.duplicate_blocks;
-        let occurrences = blocks.iter().flat_map(|block| {
-            block
-                .occurrences
-                .iter()
-                .map(move |occurrence| (block, occurrence))
-        });
-        print_bounded(
-            "Duplicate block occurrences",
-            blocks.iter().map(|block| block.occurrences.len()).sum(),
-            limit,
-            occurrences,
-            |(block, item)| {
-                println!(
-                    "  {}:{}-{} (block: {} lines, {} tokens, {} occurrences)",
-                    item.file,
-                    item.start_line,
-                    item.end_line,
-                    block.lines,
-                    block.tokens,
-                    block.occurrences.len()
-                )
-            },
-        );
-        if duplicates.duplicate_blocks_omitted > 0 {
-            println!(
-                "  {} more blocks lack details in this metrics report",
-                duplicates.duplicate_blocks_omitted
-            );
-        }
+fn print_duplicates(metrics: &MetricsSummary, limit: usize) {
+    let duplicates = &metrics.collectors.duplicates;
+    if duplicates.duplicate_lines == 0 {
+        return;
     }
-    println!("\nFull metrics report: {}", report_path.display());
+    println!(
+        "\nDuplicates: {} lines across {} files",
+        duplicates.duplicate_lines, duplicates.files_with_duplicates
+    );
+    let blocks = &duplicates.duplicate_blocks;
+    let occurrences = blocks.iter().flat_map(|block| {
+        block
+            .occurrences
+            .iter()
+            .map(move |occurrence| (block, occurrence))
+    });
+    print_bounded(
+        "Duplicate block occurrences",
+        blocks.iter().map(|block| block.occurrences.len()).sum(),
+        limit,
+        occurrences,
+        |(block, item)| {
+            println!(
+                "  {}:{}-{} (block: {} lines, {} tokens, {} occurrences)",
+                item.file,
+                item.start_line,
+                item.end_line,
+                block.lines,
+                block.tokens,
+                block.occurrences.len()
+            )
+        },
+    );
+    if duplicates.duplicate_blocks_omitted > 0 {
+        println!(
+            "  {} more blocks lack details in this metrics report",
+            duplicates.duplicate_blocks_omitted
+        );
+    }
 }
 
 fn sorted_by<'a, T, K: Ord>(

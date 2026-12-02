@@ -12,20 +12,25 @@ impl CoverageCollector {
     }
 
     fn parse_json_output(&self, stdout: &str) -> Option<f64> {
-        if let Ok(json) = serde_json::from_str::<serde_json::Value>(stdout) {
-            json.get("lines")
-                .and_then(|v| v.get("percent"))
-                .and_then(|v| v.as_f64())
-                .or_else(|| {
-                    // Try alternative format
-                    json.get("totals")
-                        .and_then(|v| v.get("lines"))
-                        .and_then(|v| v.get("percent"))
-                        .and_then(|v| v.as_f64())
-                })
-        } else {
-            None
-        }
+        let json = serde_json::from_str::<serde_json::Value>(stdout).ok()?;
+        json.get("data")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| arr.first())
+            .and_then(|entry| entry.get("totals"))
+            .and_then(|v| v.get("lines"))
+            .and_then(|v| v.get("percent"))
+            .and_then(|v| v.as_f64())
+            .or_else(|| {
+                json.get("lines")
+                    .and_then(|v| v.get("percent"))
+                    .and_then(|v| v.as_f64())
+            })
+            .or_else(|| {
+                json.get("totals")
+                    .and_then(|v| v.get("lines"))
+                    .and_then(|v| v.get("percent"))
+                    .and_then(|v| v.as_f64())
+            })
     }
 }
 
@@ -83,6 +88,16 @@ impl Default for CoverageCollector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_parse_llvm_cov_export_format() {
+        let collector = CoverageCollector::new();
+        let json = concat!(
+            r#"{"data":[{"totals":{"lines":{"count":100,"covered":84,"percent":84.0}}}],"#,
+            r#""type":"llvm.coverage.json.export"}"#
+        );
+        assert!((collector.parse_json_output(json).unwrap() - 84.0).abs() < f64::EPSILON);
+    }
 
     #[test]
     fn test_parse_json_output() {
