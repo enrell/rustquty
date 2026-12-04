@@ -415,7 +415,7 @@ dependencies = [
 
 [[package]]
 name = "rustquty"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -426,7 +426,7 @@ dependencies = [
 
 [[package]]
 name = "rustquty-core"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "globset",

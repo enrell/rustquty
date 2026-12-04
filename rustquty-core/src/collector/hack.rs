@@ -41,7 +41,7 @@ impl Collector for HackCollector {
     fn collect(&self, ctx: &Context) -> Result<CollectorOutput, CollectorError> {
         let start = std::time::Instant::now();
         let output = Command::new("cargo")
-            .args(["hack", "check", "--feature-powerset", "--no-dev-deps"])
+            .args(["hack", "check", "--feature-powerset"])
             .current_dir(&ctx.workspace_root)
             .output()
             .map_err(|e| CollectorError::IoError(e.to_string()))?;

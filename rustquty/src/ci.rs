@@ -37,7 +37,11 @@ pub fn write_workflow(
     let yaml_variant = workflows_dir.join("rustquty.yaml");
     if std::fs::symlink_metadata(&yaml_variant).is_ok() {
         bail!(
-            "{} already exists; GitHub runs both .yaml and .yml workflows, so generating {} would duplicate it — remove or rename the existing file first",
+            concat!(
+                "{} already exists; GitHub runs both .yaml and .yml workflows, ",
+                "so generating {} would duplicate it — ",
+                "remove or rename the existing file first"
+            ),
             yaml_variant.display(),
             path.display()
         );
@@ -179,7 +183,13 @@ pub fn render_workflow(profile: Profile, branch: &str, report_dir: &str) -> Stri
         ));
     }
 
-    yaml.push_str(&format!(
+    yaml.push_str(&render_scan_steps(profile, report_dir));
+
+    yaml
+}
+
+fn render_scan_steps(profile: Profile, report_dir: &str) -> String {
+    format!(
         concat!(
             "\n",
             "      - name: Install rustquty\n",
@@ -188,7 +198,10 @@ pub fn render_workflow(profile: Profile, branch: &str, report_dir: &str) -> Stri
             "      - name: Check for committed baseline\n",
             "        run: |\n",
             "          if [ ! -f {dir}/baseline.json ]; then\n",
-            "            echo \"::warning::{dir}/baseline.json is not committed — the gate bootstraps from the current scan and always passes. Run 'rustquty qa' locally and commit {dir}/baseline.json to enable regression detection.\"\n",
+            "            echo \"::warning::{dir}/baseline.json is not committed — ",
+            "the gate bootstraps from the current scan and always passes. ",
+            "Run 'rustquty qa' locally and commit {dir}/baseline.json ",
+            "to enable regression detection.\"\n",
             "          fi\n",
             "\n",
             "      - name: Run rustquty\n",
@@ -204,9 +217,7 @@ pub fn render_workflow(profile: Profile, branch: &str, report_dir: &str) -> Stri
         ),
         profile = profile_name(profile),
         dir = report_dir,
-    ));
-
-    yaml
+    )
 }
 
 #[cfg(test)]

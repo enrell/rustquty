@@ -5,3 +5,7 @@
 *.swp
 *.swo
 *~rustquty.toml
+
+# rustquty scan artifacts (only baseline.json is tracked)
+quality/metricsSummary.json
+quality/qualityReport.json

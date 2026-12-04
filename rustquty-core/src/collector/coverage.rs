@@ -49,9 +49,17 @@ impl Collector for CoverageCollector {
 
     fn collect(&self, ctx: &Context) -> Result<CollectorOutput, CollectorError> {
         let start = std::time::Instant::now();
+        // Isolate the instrumented build in its own target dir. llvm-cov
+        // rebuilds with different RUSTFLAGS than clippy/nextest, and in the
+        // shared target dir the concurrent collectors evict each other's
+        // artifacts mid-build, hard-failing one another (parallel scans).
         let output = Command::new("cargo")
             .args(["llvm-cov", "--json", "--quiet"])
             .current_dir(&ctx.workspace_root)
+            .env(
+                "CARGO_TARGET_DIR",
+                ctx.workspace_root.join("target").join("rustquty-llvm-cov"),
+            )
             .output()
             .map_err(|e| CollectorError::IoError(e.to_string()))?;
 

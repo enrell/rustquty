@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.1] - 2026-12-04
+
+### Fixed
+
+- Parallel scans no longer corrupt each other's builds: the `hack` collector dropped `--no-dev-deps`, which rewrote the workspace's real `Cargo.toml` files mid-scan and caused concurrent `tests`/`coverage` builds to fail with missing dev-dependency errors.
+- The `coverage` collector now builds in an isolated target directory (`target/rustquty-llvm-cov`), so instrumented artifacts no longer evict the artifacts of concurrent collectors.
+
 ## [0.6.0] - 2026-12-04
 
 ### Fixed
@@ -217,7 +224,8 @@ max-nesting-depth = 5             # Optional
 | hack | `cargo-hack` | `cargo install cargo-hack` |
 | mutants | `cargo-mutants` | `cargo install cargo-mutants` |
 
-[unreleased]: https://github.com/enrell/rustquty/compare/v0.6.0...HEAD
+[unreleased]: https://github.com/enrell/rustquty/compare/v0.6.1...HEAD
+[0.6.1]: https://github.com/enrell/rustquty/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/enrell/rustquty/compare/v0.5.0...v0.6.0
 [0.1.0]: https://github.com/enrell/rustquty/releases/tag/v0.1.0
 [0.2.0]: https://github.com/enrell/rustquty/releases/tag/v0.2.0
