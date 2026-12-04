@@ -13,7 +13,7 @@ Local-first quality scanner for Rust projects.
 - **Profile-based Scanning**: fast (fmt+clippy), full (all except mutants), deep (all)
 - **Baseline Comparison**: Compare current metrics against established baselines
 - **Ratchet Model**: Thresholds auto-set from current metrics; gate fails if quality degrades
-- **CI/CD Ready**: GitHub Actions integration with artifact upload on failure
+- **CI/CD Ready**: `rustquty ci` generates a GitHub Actions workflow that gates PRs and uploads quality reports as artifacts
 - **Local-first**: No network I/O at runtime; all calls go to local Cargo subcommands
 
 ## Installation
@@ -66,6 +66,7 @@ Commands:
   init-baseline    Create baseline.json from current metricsSummary.json
   update-baseline  Update baseline.json from current metricsSummary.json (prints diff)
   doctor           Check which collectors are available on $PATH
+  ci               Generate a GitHub Actions workflow running rustquty on PRs and pushes
   help             Print this message or the help of the given subcommand(s)
 
 Options:
@@ -188,7 +189,20 @@ Baselines made with earlier versions may reflect ignored dependencies, build out
 
 ## GitHub Actions
 
-Add to your workflow:
+Generate a ready-to-use workflow with:
+
+```bash
+rustquty ci
+```
+
+This writes `.github/workflows/rustquty.yml` into your project: on every pull request and push, it installs the Rust toolchain, the cargo tools your scan profile needs (via pre-built binaries), and rustquty itself, then runs `rustquty qa`. The job fails when the gate fails, and the quality JSON reports are uploaded as workflow artifacts. Use `rustquty ci --force` to overwrite an existing generated workflow.
+
+Two things to do once:
+
+1. **Commit `quality/baseline.json`.** Without it, each CI run bootstraps the baseline from the current scan and the gate always passes. Run `rustquty qa` locally once and commit the file so regressions are detected. The generated workflow warns in the run log while the baseline is missing.
+2. **Require the check to block merges.** In your repository settings under branch protection, mark the `quality` status check as required for your default branch.
+
+The generated workflow is a starting point — edit it freely, or write your own:
 
 ```yaml
 jobs:

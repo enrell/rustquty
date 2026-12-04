@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-04
+
+### Fixed
+
+- The `deny` gate no longer ignores its baseline tolerance: a scan within `max_banned`/`max_license_violations` passes even when cargo-deny reports violations, consistent with the clippy and audit ratchets. Previously any cargo-deny violation failed the gate regardless of the baseline.
+
+### Added
+
+- `rustquty ci` generates a GitHub Actions workflow (`.github/workflows/rustquty.yml`) that runs `rustquty qa` on pull requests and pushes, installing the cargo tools required by the scan profile from pre-built binaries and uploading the quality reports as artifacts. The generated workflow warns when `quality/baseline.json` is not committed, since the gate cannot detect regressions without it. It refuses to overwrite anything itself: an existing `rustquty.yml` requires `--force`, a pre-existing `rustquty.yaml` (which GitHub would run as a duplicate) or a non-regular file at the target path is never touched even with `--force`; the `--profile` flag or `[profile].default` selects the scan profile baked into the workflow.
+
 ## [0.5.0] - 2026-12-02
 
 ### Added
@@ -207,6 +217,8 @@ max-nesting-depth = 5             # Optional
 | hack | `cargo-hack` | `cargo install cargo-hack` |
 | mutants | `cargo-mutants` | `cargo install cargo-mutants` |
 
+[unreleased]: https://github.com/enrell/rustquty/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/enrell/rustquty/compare/v0.5.0...v0.6.0
 [0.1.0]: https://github.com/enrell/rustquty/releases/tag/v0.1.0
 [0.2.0]: https://github.com/enrell/rustquty/releases/tag/v0.2.0
 [0.3.0]: https://github.com/enrell/rustquty/releases/tag/v0.3.0

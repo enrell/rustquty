@@ -227,9 +227,8 @@ impl<'a> GateRunner<'a> {
         let c = &self.summary.collectors;
         let t = self.thresholds;
 
-        let deny_counts_ok = c.deny.banned_count <= t.deny.max_banned
+        let deny_pass = c.deny.banned_count <= t.deny.max_banned
             && c.deny.license_violations <= t.deny.max_license_violations;
-        let deny_pass = deny_counts_ok && c.deny.status != CollectorStatus::Fail;
         self.check_metric(
             &c.deny.status,
             MetricCheck {
@@ -612,6 +611,25 @@ mod tests {
 
         let report = Gate::run(&summary, &baseline);
         assert!(matches!(report.gate_result, GateResult::Pass));
+    }
+
+    #[test]
+    fn test_deny_ratchet_tolerates_violations_within_baseline() {
+        let mut summary = passing_summary();
+        summary.collectors.deny.status = CollectorStatus::Fail;
+        summary.collectors.deny.license_violations = 2;
+
+        let mut baseline = standard_baseline();
+        baseline.thresholds.deny.max_license_violations = 2;
+
+        let report = Gate::run(&summary, &baseline);
+        assert!(matches!(report.gate_result, GateResult::Pass));
+
+        summary.collectors.deny.license_violations = 3;
+        let report = Gate::run(&summary, &baseline);
+        assert!(matches!(report.gate_result, GateResult::Fail));
+        assert_eq!(report.violations.len(), 1);
+        assert_eq!(report.violations[0].collector, "deny");
     }
 
     #[test]

@@ -53,3 +53,9 @@ Use this checklist when asked to cut and publish a rustquty release.
    - Re-check crates.io for both crates and confirm `default_version`, `max_version`, and `newest_version` match the release.
    - Run `git status --short` and confirm only intentional unrelated local files remain.
    - Report the commit hash, tag, pushed remotes, published crate versions, test results, and any remaining worktree notes.
+
+## Scope
+
+- This file covers this project. Work only inside `~/code/portfolio/rustquty`.
+- Do not read, list, search or change other folders under `~/code` (sibling projects, the group folder, other groups) unless the user asks for it in this conversation and names the path.
+- If the task depends on another project, stop and ask before opening it.

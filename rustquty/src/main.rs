@@ -1,5 +1,6 @@
 //! rustquty CLI — local-first quality scanner for Rust projects.
 
+mod ci;
 mod collectors;
 mod diagnostics;
 
@@ -138,6 +139,13 @@ enum Commands {
 
     /// Check which collectors are available on $PATH
     Doctor,
+
+    /// Generate a GitHub Actions workflow running rustquty on PRs and pushes
+    Ci {
+        /// Overwrite an existing workflow without prompting
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 struct EffectiveConfig {
@@ -345,7 +353,21 @@ fn dispatch_command(
         Commands::InitBaseline { force } => handle_init_baseline(&opts.output_dir, force),
         Commands::UpdateBaseline => handle_update_baseline(&opts.output_dir),
         Commands::Doctor => handle_doctor(),
+        Commands::Ci { force } => handle_ci(ctx, force),
     }
+}
+
+fn handle_ci(ctx: &Context, force: bool) -> Result<ExitCode> {
+    let path = ci::write_workflow(&ctx.workspace_root, &ctx.output_dir, ctx.profile, force)?;
+    println!("Created {}", path.display());
+    println!();
+    println!("Next steps:");
+    println!("  1. Commit the baseline file (quality/baseline.json by default) so the");
+    println!("     gate can detect regressions — run `rustquty qa` locally once first.");
+    println!("  2. Push and open a pull request to see the check run.");
+    println!("  3. To block merges on failure, require the 'quality' status check");
+    println!("     in your repository's branch protection settings.");
+    Ok(ExitCode::SUCCESS)
 }
 
 fn handle_init(output_dir: &Path) -> Result<ExitCode> {
