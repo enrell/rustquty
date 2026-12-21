@@ -1,6 +1,7 @@
 //! Source discovery shared by the native collectors and the CLI.
 
-use crate::{ConfigScan, Context};
+use crate::config::ConfigScan;
+use crate::context::Context;
 use anyhow::{Context as _, Result, bail};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use ignore::WalkBuilder;
@@ -133,7 +134,7 @@ fn compile_globs(field: &str, patterns: &[String]) -> Result<GlobSet> {
         .with_context(|| format!("could not compile scan.{field} globs"))
 }
 
-fn build_glob(pattern: &str) -> Result<globset::Glob, globset::Error> {
+pub(crate) fn build_glob(pattern: &str) -> Result<globset::Glob, globset::Error> {
     GlobBuilder::new(pattern)
         .literal_separator(true)
         .backslash_escape(true)

@@ -1,16 +1,22 @@
 //! Collector framework and trait definition.
 
+pub mod architecture;
 pub mod audit;
 pub mod clippy;
 pub mod complexity;
 pub mod coverage;
 pub mod deny;
+pub mod deps;
 pub mod duplicates;
 pub mod fmt;
+mod growth;
 pub mod hack;
 pub mod loc;
 pub mod mutants;
+mod policy;
+mod process;
 pub mod size;
+mod test_timing;
 pub mod tests;
 
 use crate::config::ConfigScan;
@@ -256,10 +262,15 @@ fn skipped_collectors_summary() -> CollectorsSummary {
             failed: 0,
             ignored: 0,
             runner: None,
+            duration_ms: 0,
+            timed_out: false,
+            slow_tests: vec![],
+            slowest_tests: vec![],
         },
         coverage: CoverageResult {
             status: CollectorStatus::Skipped,
             line_percent: 0.0,
+            files_below_minimum: vec![],
         },
         deny: DenyResult {
             status: CollectorStatus::Skipped,
@@ -285,6 +296,8 @@ fn skipped_collectors_summary() -> CollectorsSummary {
         loc: skipped_loc(),
         size: skipped_size(),
         complexity: skipped_complexity(),
+        architecture: Default::default(),
+        deps: Default::default(),
     }
 }
 
@@ -337,6 +350,7 @@ fn skipped_complexity() -> ComplexityResult {
         max_cyclomatic_complexity: 0,
         max_nesting_depth: 0,
         complex_functions: 0,
+        max_loop_nesting: 0,
         violations: vec![],
     }
 }
@@ -356,12 +370,31 @@ fn apply_collector_output(
         "audit" => apply_audit(&mut c.audit, status, details),
         "hack" => apply_hack(&mut c.hack, status, details),
         "mutants" => apply_mutants(&mut c.mutants, status, details),
+        _ => apply_native_output(c, name, status, details),
+    }
+}
+
+fn apply_native_output(
+    c: &mut CollectorsSummary,
+    name: &str,
+    status: &CollectorStatus,
+    details: Option<&Value>,
+) {
+    match name {
         "duplicates" => apply_duplicates(&mut c.duplicates, status, details),
         "loc" => apply_loc(&mut c.loc, status, details),
         "size" => apply_size(&mut c.size, status, details),
         "complexity" => apply_complexity(&mut c.complexity, status, details),
+        "architecture" => {
+            policy::apply(&mut c.architecture, details, |res| &mut res.status, status)
+        }
+        "deps" => policy::apply(&mut c.deps, details, |res| &mut res.status, status),
         _ => {}
     }
+}
+
+fn json_list<T: serde::de::DeserializeOwned>(val: &Value, key: &str) -> Vec<T> {
+    serde_json::from_value(val[key].clone()).unwrap_or_default()
 }
 
 fn json_u32(val: &Value, key: &str) -> u32 {
@@ -403,6 +436,10 @@ fn apply_tests(res: &mut TestResult, status: &CollectorStatus, details: Option<&
         res.failed = json_u32(d, "failed");
         res.ignored = json_u32(d, "ignored");
         res.runner = d["runner"].as_str().map(String::from);
+        res.duration_ms = d["durationMs"].as_u64().unwrap_or(0);
+        res.timed_out = d["timedOut"].as_bool().unwrap_or(false);
+        res.slow_tests = json_list(d, "slowTests");
+        res.slowest_tests = json_list(d, "slowestTests");
     }
     res.status.clone_from(status);
 }
@@ -410,6 +447,7 @@ fn apply_tests(res: &mut TestResult, status: &CollectorStatus, details: Option<&
 fn apply_coverage(res: &mut CoverageResult, status: &CollectorStatus, details: Option<&Value>) {
     if let Some(d) = details {
         res.line_percent = d["linePercent"].as_f64().unwrap_or(0.0);
+        res.files_below_minimum = json_list(d, "filesBelowMinimum");
     }
     res.status.clone_from(status);
 }
@@ -548,6 +586,7 @@ fn apply_complexity(res: &mut ComplexityResult, status: &CollectorStatus, detail
         res.max_cyclomatic_complexity = json_u32(d, "maxCyclomaticComplexity");
         res.max_nesting_depth = json_u32(d, "maxNestingDepth");
         res.complex_functions = json_u32(d, "complexFunctions");
+        res.max_loop_nesting = json_u32(d, "maxLoopNesting");
         res.violations = parse_rule_violations(&d["violations"], |v| ComplexityViolation {
             rule_id: v["ruleId"].as_str().unwrap_or("").to_string(),
             file: v["file"].as_str().unwrap_or("").to_string(),

@@ -1,5 +1,6 @@
 //! Complexity collector — measures cyclomatic complexity and nesting depth per function.
 
+use super::growth::{branching_recursion, max_loop_nesting};
 use super::{Collector, CollectorError, CollectorOutput, collect_native_source, read_rust_source};
 use crate::config::ComplexityConfig;
 use crate::context::Context;
@@ -14,6 +15,9 @@ struct FunctionComplexity {
     start_line: u32,
     cyclomatic_complexity: u32,
     nesting_depth: u32,
+    loop_nesting: u32,
+    /// Self-calls on the worst path when the recursion branches on a shrinking counter.
+    branching_calls: Option<u32>,
 }
 
 /// A violation detected by the complexity collector.
@@ -219,6 +223,8 @@ fn analyze_fn_block(
         walker.visit_stmt(stmt);
     }
     FunctionComplexity {
+        loop_nesting: max_loop_nesting(block),
+        branching_calls: branching_recursion(&name, block),
         name,
         file: file_stem.to_string(),
         start_line,
@@ -256,13 +262,16 @@ impl ComplexityCollector {
         let mut violations = Vec::new();
         let mut max_cyclomatic = 0u32;
         let mut max_nesting = 0u32;
+        let mut max_loop_nesting = 0u32;
 
         for path in sources {
             let content = read_rust_source(ctx, path)?;
             for func in extract_complexity(&content, path) {
                 max_cyclomatic = max_cyclomatic.max(func.cyclomatic_complexity);
                 max_nesting = max_nesting.max(func.nesting_depth);
+                max_loop_nesting = max_loop_nesting.max(func.loop_nesting);
                 self.check_violations(&func, &mut violations);
+                self.check_growth(&func, &mut violations);
                 all_functions.push(func);
             }
         }
@@ -286,6 +295,7 @@ impl ComplexityCollector {
             "functions": all_functions.len() as u32,
             "maxCyclomaticComplexity": max_cyclomatic,
             "maxNestingDepth": max_nesting,
+            "maxLoopNesting": max_loop_nesting,
             "complexFunctions": complex_functions,
             "violations": violations,
         });
@@ -335,6 +345,56 @@ impl ComplexityCollector {
                 actual: func.nesting_depth,
                 threshold: max,
                 severity: "major".to_string(),
+            });
+        }
+    }
+}
+
+impl ComplexityCollector {
+    /// Rules about how the running time grows with the input: nested loops and recursion that
+    /// branches on a shrinking counter.
+    fn check_growth(&self, func: &FunctionComplexity, violations: &mut Vec<ComplexityViolation>) {
+        if let Some(max) = self.config.max_loop_nesting
+            && func.loop_nesting > max
+        {
+            violations.push(ComplexityViolation {
+                rule_id: "complexity:max-loop-nesting".to_string(),
+                file: func.file.clone(),
+                line: func.start_line,
+                function: Some(func.name.clone()),
+                message: format!(
+                    "Function `{}` nests loops {} deep; maximum allowed is {}",
+                    func.name, func.loop_nesting, max
+                ),
+                actual: func.loop_nesting,
+                threshold: max,
+                severity: "major".to_string(),
+            });
+        }
+        let qualified = format!("{}::{}", func.file.replace('\\', "/"), func.name);
+        let exempt = self
+            .config
+            .allow_branching_recursion
+            .iter()
+            .any(|entry| *entry == func.name || *entry == qualified);
+        if self.config.deny_branching_recursion == Some(true)
+            && !exempt
+            && let Some(calls) = func.branching_calls
+        {
+            violations.push(ComplexityViolation {
+                rule_id: "complexity:branching-recursion".to_string(),
+                file: func.file.clone(),
+                line: func.start_line,
+                function: Some(func.name.clone()),
+                message: format!(
+                    "Function `{}` can call itself {} times per call on a counter that shrinks by a \
+                     constant, which grows exponentially; memoize it, make it iterative, or list it in \
+                     allow-branching-recursion",
+                    func.name, calls
+                ),
+                actual: calls,
+                threshold: 1,
+                severity: "critical".to_string(),
             });
         }
     }
@@ -594,6 +654,53 @@ impl Foo {
                 .iter()
                 .any(|v| v["ruleId"] == "complexity:max-nesting-depth")
         );
+    }
+
+    #[test]
+    fn test_growth_rules_report_nested_loops_and_branching_recursion() {
+        let content = concat!(
+            "fn fib(n: u64) -> u64 { if n < 2 { return n; } fib(n - 1) + fib(n - 2) }\n",
+            "fn tree(n: u64) -> u64 { if n < 2 { return n; } tree(n - 1) + tree(n - 2) }\n",
+            "fn cube(v: &[u32]) { for a in v { for b in v { for c in v { let _ = (a, b, c); } } } }\n",
+        );
+        let dir = temp_file(content);
+        let ctx = Context::new(dir.path().to_path_buf());
+        let config = ComplexityConfig {
+            max_loop_nesting: Some(2),
+            deny_branching_recursion: Some(true),
+            allow_branching_recursion: vec!["test.rs::tree".to_string()],
+            ..ComplexityConfig::default()
+        };
+        let output = ComplexityCollector::with_config(config)
+            .collect(&ctx)
+            .unwrap();
+        let details: serde_json::Value = serde_json::from_str(&output.stdout).unwrap();
+
+        assert_eq!(details["maxLoopNesting"], 3);
+        let found: Vec<(&str, &str, u64)> = details["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| {
+                (
+                    v["function"].as_str().unwrap(),
+                    v["ruleId"].as_str().unwrap(),
+                    v["actual"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("fib", "complexity:branching-recursion", 2),
+                ("cube", "complexity:max-loop-nesting", 3),
+            ]
+        );
+        assert_eq!(output.status, crate::schema::CollectorStatus::Fail);
+
+        // Without the rules switched on, the same source reports nothing.
+        let quiet = ComplexityCollector::new().collect(&ctx).unwrap();
+        assert_eq!(quiet.status, crate::schema::CollectorStatus::Pass);
     }
 
     #[test]

@@ -3,19 +3,24 @@
 mod ci;
 mod collectors;
 mod diagnostics;
+mod effective;
+mod summary;
 
 use anyhow::{Context as _, Result, bail};
 use clap::{Parser, Subcommand};
+use collectors::CollectorConfigs;
+use effective::{EffectiveConfig, profile_includes};
 use rustquty_core::gate::GateConfig;
 use rustquty_core::source::discover_rust_sources;
 use rustquty_core::{
     BaselineWriter, Gate,
-    config::{ComplexityConfig, Config, ConfigGate, ConfigScan, LocConfig, SizeConfig},
+    config::{Config, ConfigScan},
     context::{CollectorName, Context, Profile},
-    schema::{Baseline, CollectorStatus, GateResult, MetricsSummary, QualityReport},
+    schema::{Baseline, GateResult, MetricsSummary, QualityReport},
 };
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use summary::{print_human_report, print_human_summary};
 
 const DEFAULT_MAX_DIAGNOSTICS: usize = 20;
 
@@ -148,13 +153,6 @@ enum Commands {
     },
 }
 
-struct EffectiveConfig {
-    size: Option<SizeConfig>,
-    complexity: Option<ComplexityConfig>,
-    loc: Option<LocConfig>,
-    gate: Option<GateConfig>,
-}
-
 struct RunOptions {
     output_dir: PathBuf,
     json: bool,
@@ -192,7 +190,7 @@ fn run() -> Result<ExitCode> {
     ctx.profile = resolve_profile(cli.profile.as_deref(), &config.profile.default)?;
     apply_disabled_collectors(&mut ctx, &config, &cli.disable_collector);
 
-    let effective = resolve_gate_configs(&config.gate);
+    let effective = effective::resolve(&config, ctx.profile);
     let opts = RunOptions {
         output_dir,
         json: cli.json,
@@ -243,77 +241,6 @@ fn apply_disabled_collectors(ctx: &mut Context, config: &Config, cli_disabled: &
             Ok(_) => {}
             Err(_) => eprintln!("warning: unknown collector '{name}', ignoring"),
         }
-    }
-}
-
-fn resolve_gate_configs(gate: &ConfigGate) -> EffectiveConfig {
-    let d = gate.defaults.as_ref();
-    let s = gate.size.as_ref();
-    let c = gate.complexity.as_ref();
-    let l = gate.loc.as_ref();
-
-    let size = SizeConfig {
-        max_lines_per_file: s
-            .and_then(|x| x.max_lines_per_file)
-            .or_else(|| d.and_then(|x| x.max_lines_per_file)),
-        max_code_lines_per_file: s
-            .and_then(|x| x.max_code_lines_per_file)
-            .or_else(|| d.and_then(|x| x.max_code_lines_per_file)),
-        max_lines_per_function: s
-            .and_then(|x| x.max_lines_per_function)
-            .or_else(|| d.and_then(|x| x.max_lines_per_function)),
-        max_parameters_per_function: s
-            .and_then(|x| x.max_parameters_per_function)
-            .or_else(|| d.and_then(|x| x.max_parameters_per_function)),
-    };
-    let complexity = ComplexityConfig {
-        max_cyclomatic_per_function: c
-            .and_then(|x| x.max_cyclomatic_per_function)
-            .or_else(|| d.and_then(|x| x.max_cyclomatic_per_function)),
-        max_nesting_depth: c
-            .and_then(|x| x.max_nesting_depth)
-            .or_else(|| d.and_then(|x| x.max_nesting_depth)),
-    };
-    let loc = LocConfig {
-        max_line_length: l
-            .and_then(|x| x.max_line_length)
-            .or_else(|| d.and_then(|x| x.max_line_length)),
-    };
-    let min_coverage_percent = gate
-        .coverage
-        .as_ref()
-        .and_then(|x| x.min_line_percent)
-        .or_else(|| d.and_then(|x| x.min_coverage_percent));
-
-    let gate_cfg = GateConfig {
-        max_cyclomatic_per_function: complexity.max_cyclomatic_per_function,
-        max_nesting_depth: complexity.max_nesting_depth,
-        max_lines_per_function: size.max_lines_per_function,
-        max_lines_per_file: size.max_lines_per_file,
-        max_code_lines_per_file: size.max_code_lines_per_file,
-        max_parameters_per_function: size.max_parameters_per_function,
-        min_coverage_percent,
-        max_duplicate_lines: d.and_then(|x| x.max_duplicate_lines),
-        max_clippy_warnings: d.and_then(|x| x.max_clippy_warnings),
-        max_line_length: loc.max_line_length,
-    };
-
-    let has_gate = gate_cfg.max_cyclomatic_per_function.is_some()
-        || gate_cfg.max_nesting_depth.is_some()
-        || gate_cfg.max_lines_per_function.is_some()
-        || gate_cfg.max_lines_per_file.is_some()
-        || gate_cfg.max_code_lines_per_file.is_some()
-        || gate_cfg.max_parameters_per_function.is_some()
-        || gate_cfg.min_coverage_percent.is_some()
-        || gate_cfg.max_duplicate_lines.is_some()
-        || gate_cfg.max_clippy_warnings.is_some()
-        || gate_cfg.max_line_length.is_some();
-
-    EffectiveConfig {
-        size: (size != SizeConfig::default()).then_some(size),
-        complexity: (complexity != ComplexityConfig::default()).then_some(complexity),
-        loc: (loc != LocConfig::default()).then_some(loc),
-        gate: has_gate.then_some(gate_cfg),
     }
 }
 
@@ -391,13 +318,7 @@ fn handle_collect(
     effective: EffectiveConfig,
     opts: &RunOptions,
 ) -> Result<ExitCode> {
-    let summary = run_collectors(
-        ctx,
-        scan,
-        effective.size,
-        effective.complexity,
-        effective.loc,
-    )?;
+    let summary = run_collectors(ctx, scan, effective.collectors)?;
     let json = serde_json::to_string_pretty(&summary)?;
     let path = opts.output_dir.join("metricsSummary.json");
     std::fs::create_dir_all(&opts.output_dir)?;
@@ -435,13 +356,7 @@ fn handle_qa(
     effective: EffectiveConfig,
     opts: &RunOptions,
 ) -> Result<ExitCode> {
-    let summary = run_collectors(
-        ctx,
-        scan,
-        effective.size,
-        effective.complexity,
-        effective.loc,
-    )?;
+    let summary = run_collectors(ctx, scan, effective.collectors)?;
     let json = serde_json::to_string_pretty(&summary)?;
     let summary_path = opts.output_dir.join("metricsSummary.json");
     std::fs::create_dir_all(&opts.output_dir)?;
@@ -482,7 +397,7 @@ fn handle_update_baseline(output_dir: &Path) -> Result<ExitCode> {
 }
 
 fn handle_doctor() -> Result<ExitCode> {
-    let all = collectors::all_collectors(None, None, None);
+    let all = collectors::all_collectors(CollectorConfigs::default());
     println!(
         "rustquty {} — collector availability\n",
         env!("CARGO_PKG_VERSION")
@@ -524,11 +439,9 @@ fn gate_exit_code(report: &QualityReport) -> ExitCode {
 fn run_collectors(
     ctx: &Context,
     scan: &ConfigScan,
-    size_config: Option<SizeConfig>,
-    complexity_config: Option<ComplexityConfig>,
-    loc_config: Option<LocConfig>,
+    configs: CollectorConfigs,
 ) -> Result<MetricsSummary> {
-    let all = collectors::all_collectors(size_config, complexity_config, loc_config);
+    let all = collectors::all_collectors(configs);
     let enabled: Vec<_> = all
         .into_iter()
         .filter(|col| is_collector_enabled(ctx, col.name()))
@@ -560,144 +473,5 @@ fn is_collector_enabled(ctx: &Context, name: &str) -> bool {
         return false;
     }
 
-    match ctx.profile {
-        Profile::Fast => name == "fmt" || name == "clippy",
-        Profile::Full => name != "mutants",
-        Profile::Deep => true,
-    }
-}
-
-fn print_human_summary(summary: &MetricsSummary) {
-    println!("rustquty {} — metrics", env!("CARGO_PKG_VERSION"));
-    println!("project: {}", summary.project.name);
-    println!("collectors:");
-    let c = &summary.collectors;
-    print_row("fmt", &c.fmt.status, "");
-    print_row(
-        "clippy",
-        &c.clippy.status,
-        &format!("({} warnings)", c.clippy.warning_count),
-    );
-    print_row(
-        "tests",
-        &c.tests.status,
-        &format!(
-            "({} passed, {} failed, {} ignored)",
-            c.tests.passed, c.tests.failed, c.tests.ignored
-        ),
-    );
-    print_row(
-        "coverage",
-        &c.coverage.status,
-        &format!("({:.1}%)", c.coverage.line_percent),
-    );
-    print_row(
-        "deny",
-        &c.deny.status,
-        &format!(
-            "({} banned, {} license violations)",
-            c.deny.banned_count, c.deny.license_violations
-        ),
-    );
-    print_row(
-        "audit",
-        &c.audit.status,
-        &format!(
-            "({} vulns, {} critical)",
-            c.audit.vulnerability_count, c.audit.critical_count
-        ),
-    );
-    print_row("hack", &c.hack.status, "");
-    print_row(
-        "mutants",
-        &c.mutants.status,
-        &format!(
-            "({:.1}% score, {} caught, {} missed)",
-            c.mutants.mutation_score * 100.0,
-            c.mutants.caught,
-            c.mutants.missed
-        ),
-    );
-    print_native_rows(c);
-}
-
-fn print_native_rows(c: &rustquty_core::schema::CollectorsSummary) {
-    print_row(
-        "duplicates",
-        &c.duplicates.status,
-        &format!(
-            "({} total, {} dup)",
-            c.duplicates.total_lines, c.duplicates.duplicate_lines
-        ),
-    );
-    print_row(
-        "loc",
-        &c.loc.status,
-        &format!("({} lines, {} files)", c.loc.total_lines, c.loc.files),
-    );
-    print_row(
-        "size",
-        &c.size.status,
-        &format!(
-            "({} files, {} max lines)",
-            c.size.files, c.size.max_lines_per_file
-        ),
-    );
-    print_row(
-        "complexity",
-        &c.complexity.status,
-        &format!(
-            "({} funcs, {} max cc)",
-            c.complexity.functions, c.complexity.max_cyclomatic_complexity
-        ),
-    );
-}
-
-fn print_row(name: &str, status: &CollectorStatus, detail: &str) {
-    print!("  {name:<10} ");
-    print_status(status, detail);
-}
-
-fn print_human_report(report: &QualityReport) {
-    println!("────────────────────────────────────────────────────");
-    let s = &report.summary;
-    println!(
-        "  collectors: {} run, {} passed, {} failed, {} skipped",
-        s.collectors_run, s.collectors_passed, s.collectors_failed, s.collectors_skipped
-    );
-
-    println!("────────────────────────────────────────────────────");
-    println!("  gate result: {:?}", report.gate_result);
-    println!(
-        "  exit code:   {}",
-        if matches!(report.gate_result, GateResult::Fail) {
-            1
-        } else {
-            0
-        }
-    );
-
-    if !report.violations.is_empty() {
-        println!("\nviolations:");
-        for v in &report.violations {
-            println!(
-                "  - {}: {} (baseline: {}, current: {})",
-                v.collector, v.metric, v.baseline_value, v.current_value
-            );
-        }
-    }
-}
-
-fn print_status(status: &CollectorStatus, detail: &str) {
-    let mark = match status {
-        CollectorStatus::Pass => "✓ pass",
-        CollectorStatus::Fail => "✗ FAIL",
-        CollectorStatus::Skipped => "○ skip",
-        CollectorStatus::Error => "⚠ error",
-    };
-    if detail.is_empty() {
-        println!("{mark}");
-    } else {
-        println!("{mark}      {detail}");
-    }
+    profile_includes(ctx.profile, name)
 }

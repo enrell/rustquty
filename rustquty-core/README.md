@@ -4,7 +4,7 @@ Core library for [rustquty](https://github.com/enrell/rustquty), a local-first q
 
 ## Collectors
 
-This crate provides 12 quality collectors:
+This crate provides 14 quality collectors:
 
 | Collector | Description | External tool |
 |-----------|-------------|---------------|
@@ -19,7 +19,9 @@ This crate provides 12 quality collectors:
 | `duplicates` | Token-based duplicate block detection | built-in |
 | `loc` | Lines of code + configurable line length | built-in |
 | `size` | Per-file/per-function size (AST) | built-in |
-| `complexity` | Cyclomatic complexity + nesting (AST) | built-in |
+| `complexity` | Cyclomatic complexity, nesting, loop nesting, branching recursion (AST) | built-in |
+| `architecture` | Layer, crate, and import rules between modules (AST) | built-in |
+| `deps` | Allowed, forbidden, and unused `Cargo.toml` dependencies | built-in |
 
 ## Features
 
@@ -66,9 +68,15 @@ let config = GateConfig {
 let report = Gate::run_with_config(&summary, &baseline, Some(&config));
 ```
 
+## Policy collectors
+
+`ArchitectureCollector::with_config(config.architecture)` and `DepsCollector::with_config(config.deps)` take the `[architecture]` and `[deps]` sections of a `Config`. Both report `Skipped` when the section has no rules. `TestCollector::with_config` takes `[gate.tests]` (time budget) and `CoverageCollector::with_config` takes `[gate.coverage]` (per-file minimum).
+
+`GateConfig` carries the matching gate settings: `required_collectors` (a skipped collector in the list fails the gate), `max_architecture_violations`, `max_deps_violations`, `max_loop_nesting`, and `deny_branching_recursion`. `Config::load` and `Config::parse` reject policy sections with unknown keys or names.
+
 ## Native source scope
 
-`source::discover_rust_sources(&ctx, &scan)` returns sorted project-relative paths. The four native source collectors share that list through `execute_collectors_with_scan`, which skips discovery when no enabled collector needs source files and returns an error if native analysis cannot complete. `execute_collectors` uses the default scan scope and reports discovery failures through the native collectors' error statuses.
+`source::discover_rust_sources(&ctx, &scan)` returns sorted project-relative paths. The native source collectors share that list through `execute_collectors_with_scan`, which skips discovery when no enabled collector needs source files and returns an error if native analysis cannot complete. `execute_collectors` uses the default scan scope and reports discovery failures through the native collectors' error statuses.
 
 `ConfigScan` defines the `[scan]` settings. A relative `Context::output_dir` resolves against the project root for discovery. Cargo tools continue to select their own source files.
 

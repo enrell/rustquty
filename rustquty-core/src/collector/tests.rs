@@ -1,14 +1,28 @@
-//! Test collector — runs `cargo test` or `cargo nextest`.
+//! Test collector — runs `cargo test` or `cargo nextest`, optionally inside a time budget.
 
-use super::{Collector, CollectorError, CollectorOutput};
+use super::test_timing::{over_budget, parse_timings, slowest, strip_ansi, unfinished_libtest};
+use super::{Collector, CollectorError, CollectorOutput, process};
+use crate::config::TestsConfig;
 use crate::context::Context;
+use crate::schema::CollectorStatus;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
-pub struct TestCollector;
+/// Listing already built test binaries takes moments. The limit only guards a stuck cargo.
+const LIST_LIMIT: Duration = Duration::from_secs(120);
+
+pub struct TestCollector {
+    config: TestsConfig,
+}
 
 impl TestCollector {
     pub fn new() -> Self {
-        Self
+        Self::with_config(TestsConfig::default())
+    }
+
+    pub fn with_config(config: TestsConfig) -> Self {
+        Self { config }
     }
 
     pub fn runner_name(&self) -> &'static str {
@@ -25,11 +39,93 @@ impl TestCollector {
     }
 
     fn parse_test_output(&self, stdout: &str, stderr: &str) -> (u32, u32, u32) {
-        let combined = format!("{stdout}\n{stderr}");
+        let combined = strip_ansi(&format!("{stdout}\n{stderr}"));
         if let Some(counts) = parse_nextest_summary(&combined) {
             return counts;
         }
         parse_cargo_test_results(&combined)
+    }
+
+    fn has_budget(&self) -> bool {
+        self.config.max_test_seconds.is_some() || self.config.timeout_seconds.is_some()
+    }
+
+    fn command(&self, ctx: &Context, runner: &str, args: &[&str]) -> Command {
+        let mut command = Command::new("cargo");
+        if runner == "nextest" {
+            command.args(["nextest", "run"]);
+        } else {
+            command.arg("test");
+        }
+        // Plain output, so status lines parse the same under `CARGO_TERM_COLOR=always`.
+        command
+            .args(args)
+            .env("CARGO_TERM_COLOR", "never")
+            .current_dir(&ctx.workspace_root);
+        command
+    }
+
+    /// A nextest tool config that stops any test at the per-test budget. Repository settings in
+    /// `.config/nextest.toml` take precedence over it.
+    fn nextest_budget_file(&self) -> Option<PathBuf> {
+        let seconds = self.config.max_test_seconds?;
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.subsec_nanos());
+        let path = std::env::temp_dir().join(format!(
+            "rustquty-nextest-{}-{unique}.toml",
+            std::process::id()
+        ));
+        let config = format!(
+            "[profile.default]\nslow-timeout = {{ period = \"{seconds}s\", terminate-after = 1 }}\n"
+        );
+        std::fs::write(&path, config).ok().map(|()| path)
+    }
+
+    fn run_tests(&self, ctx: &Context, runner: &str) -> Result<process::Finished, CollectorError> {
+        let budget_file = (runner == "nextest")
+            .then(|| self.nextest_budget_file())
+            .flatten();
+        let tool_config = budget_file
+            .as_deref()
+            .map(|path| format!("rustquty:{}", path.display()));
+        let mut args = vec!["--no-fail-fast"];
+        if let Some(tool_config) = &tool_config {
+            args.extend(["--tool-config-file", tool_config]);
+        }
+        let limit = self.config.timeout_seconds.map(Duration::from_secs);
+        let finished = process::run(self.command(ctx, runner, &args), limit);
+        if let Some(path) = budget_file {
+            remove_quietly(&path);
+        }
+        finished.map_err(|e| CollectorError::IoError(e.to_string()))
+    }
+}
+
+impl TestCollector {
+    /// `cargo test` names a test only when it ends. After a stopped run, list the binaries to
+    /// find the tests that never did.
+    fn unfinished(&self, ctx: &Context, run: &process::Finished) -> Vec<crate::schema::TestTiming> {
+        let list = self.command(ctx, "test", &["--no-fail-fast", "--", "--list"]);
+        match process::run(list, Some(LIST_LIMIT)) {
+            Ok(listed) if listed.success => {
+                unfinished_libtest(&run.stdout, &listed.stdout, run.elapsed.as_secs_f64())
+            }
+            _ => Vec::new(),
+        }
+    }
+}
+
+fn remove_quietly(path: &Path) {
+    let _ = std::fs::remove_file(path);
+}
+
+fn error_output(finished: process::Finished, runner: &str) -> CollectorOutput {
+    CollectorOutput {
+        status: CollectorStatus::Error,
+        duration_ms: finished.elapsed.as_millis() as u64,
+        stdout: serde_json::json!({ "runner": runner }).to_string(),
+        stderr: finished.stderr,
     }
 }
 
@@ -69,7 +165,10 @@ fn parse_nextest_summary(output: &str) -> Option<(u32, u32, u32)> {
     for segment in details.split(',') {
         if let Some(n) = extract_number_before_label(segment, "passed") {
             passed += n;
-        } else if let Some(n) = extract_number_before_label(segment, "failed") {
+        } else if let Some(n) = extract_number_before_label(segment, "failed")
+            .or_else(|| extract_number_before_label(segment, "timed"))
+        {
+            // nextest counts a test stopped by its timeout as `1 timed out`.
             failed += n;
         } else if let Some(n) = extract_number_before_label(segment, "skipped") {
             skipped += n;
@@ -106,33 +205,35 @@ impl Collector for TestCollector {
     }
 
     fn collect(&self, ctx: &Context) -> Result<CollectorOutput, CollectorError> {
-        let start = std::time::Instant::now();
         let runner = self.runner_name();
+        if self.has_budget() {
+            // Build first: the budget is for running the tests, not for compiling them.
+            let build = process::run(self.command(ctx, runner, &["--no-run"]), None)
+                .map_err(|e| CollectorError::IoError(e.to_string()))?;
+            if !build.success {
+                return Ok(error_output(build, runner));
+            }
+        }
 
-        let output = if runner == "nextest" {
-            Command::new("cargo")
-                .args(["nextest", "run", "--no-fail-fast"])
-                .current_dir(&ctx.workspace_root)
-                .output()
+        let run = self.run_tests(ctx, runner)?;
+        let (passed, failed, ignored) = self.parse_test_output(&run.stdout, &run.stderr);
+        let mut timings = parse_timings(&format!("{}\n{}", run.stdout, run.stderr));
+        if run.timed_out && runner == "test" {
+            let known: Vec<String> = timings.iter().map(|timing| timing.name.clone()).collect();
+            let unfinished = self.unfinished(ctx, &run);
+            timings.extend(
+                unfinished
+                    .into_iter()
+                    .filter(|test| !known.contains(&test.name)),
+            );
+        }
+        let slow_tests = over_budget(&timings, self.config.max_test_seconds, run.timed_out);
+        let status = if failed > 0 || run.timed_out || !slow_tests.is_empty() {
+            CollectorStatus::Fail
+        } else if !run.success {
+            CollectorStatus::Error
         } else {
-            Command::new("cargo")
-                .args(["test", "--no-fail-fast"])
-                .current_dir(&ctx.workspace_root)
-                .output()
-        };
-
-        let output = output.map_err(|e| CollectorError::IoError(e.to_string()))?;
-        let duration_ms = start.elapsed().as_millis() as u64;
-        let raw_stdout = String::from_utf8_lossy(&output.stdout).to_string();
-        let raw_stderr = String::from_utf8_lossy(&output.stderr).to_string();
-
-        let (passed, failed, ignored) = self.parse_test_output(&raw_stdout, &raw_stderr);
-        let status = if failed > 0 {
-            crate::schema::CollectorStatus::Fail
-        } else if !output.status.success() {
-            crate::schema::CollectorStatus::Error
-        } else {
-            crate::schema::CollectorStatus::Pass
+            CollectorStatus::Pass
         };
 
         let details = serde_json::json!({
@@ -140,17 +241,25 @@ impl Collector for TestCollector {
             "failed": failed,
             "ignored": ignored,
             "runner": runner,
+            "durationMs": run.elapsed.as_millis() as u64,
+            "timedOut": run.timed_out,
+            "slowTests": slow_tests,
+            "slowestTests": slowest(&timings),
         });
 
-        let stderr = if runner == "nextest" {
-            format!("[runner: nextest] {raw_stderr}")
-        } else {
-            raw_stderr
-        };
+        let mut stderr = run.stderr;
+        if runner == "nextest" {
+            stderr = format!("[runner: nextest] {stderr}");
+        } else if self.config.max_test_seconds.is_some() {
+            stderr.push_str(
+                "\n[rustquty] max-test-seconds needs cargo-nextest for per-test timing; \
+                 cargo test only reports tests that run for over 60 seconds\n",
+            );
+        }
 
         Ok(CollectorOutput {
             status,
-            duration_ms,
+            duration_ms: run.elapsed.as_millis() as u64,
             stdout: serde_json::to_string(&details).unwrap_or_default(),
             stderr,
         })
@@ -200,5 +309,13 @@ mod tests {
 
         let fail = "     Summary [   0.150s] 10 tests run: 8 passed, 2 failed, 1 skipped\n";
         assert_eq!(collector.parse_test_output("", fail), (8, 2, 1));
+
+        let timeout =
+            "     Summary [   2.0s] 4 tests run: 2 passed (1 slow), 1 failed, 1 timed out\n";
+        assert_eq!(collector.parse_test_output("", timeout), (2, 2, 0));
+
+        let coloured =
+            "     \u{1b}[1mSummary\u{1b}[0m [   0.1s] 3 tests run: 3 passed, 0 skipped\n";
+        assert_eq!(collector.parse_test_output("", coloured), (3, 0, 0));
     }
 }

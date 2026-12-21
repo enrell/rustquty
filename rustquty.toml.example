@@ -14,9 +14,32 @@ default = "full"
 # hack = false
 
 [gate]
+# Collectors that must run. A listed collector that is skipped (tool not installed, disabled,
+# or no rules configured) fails the gate. Only collectors of the active profile are required.
+# require = ["tests", "coverage", "architecture", "deps"]
+
 # Override baseline thresholds at check time
 [gate.coverage]
 min-line-percent = 80.0
+# Minimum line coverage of each file
+# min-file-line-percent = 60.0
+
+# Time budget for the test run
+# [gate.tests]
+# No single test may run longer than this. Needs cargo-nextest for per-test timing.
+# max-test-seconds = 60
+# Stop the whole test run after this long. Compilation is not counted.
+# timeout-seconds = 900
+
+# [gate.complexity]
+# max-cyclomatic-per-function = 15
+# max-nesting-depth = 5
+# Deepest nesting of for, while and loop in one function
+# max-loop-nesting = 3
+# Report recursion that branches on an argument stepping by a fixed amount (exponential growth)
+# deny-branching-recursion = true
+# Functions reviewed and accepted, by name or as "path/to/file.rs::name"
+# allow-branching-recursion = ["src/tree.rs::walk"]
 
 [gate.size]
 # Maximum total lines per file (optional, omit to skip this rule)
@@ -52,6 +75,49 @@ min-coverage-percent = 80.0
 max-clippy-warnings = 0
 # ESLint default: 80, rustfmt default: 120
 max-line-length = 120
+
+# Architecture rules: which layers, crates and imports each part of the code may use.
+# The collector is skipped until this section exists.
+# [architecture]
+# Path prefixes no file may reference
+# forbidden-imports = ["std::process"]
+# Fail when a scanned file belongs to no layer
+# require-layer = true
+# Also check #[cfg(test)] code, tests/ and benches/
+# include-tests = false
+# Violations accepted for now; the gate fails above this number
+# max-violations = 0
+#
+# [[architecture.layers]]
+# name = "domain"
+# paths = ["src/domain/**"]
+# Layers this one may reference. Omit for no restriction; [] forbids every other layer.
+# may-use = []
+# Dependencies this layer may reference. Omit for no restriction.
+# allowed-crates = ["serde", "thiserror"]
+# forbidden-imports = ["std::fs", "std::net"]
+#
+# [[architecture.layers]]
+# name = "application"
+# paths = ["src/application/**"]
+# may-use = ["domain"]
+#
+# [[architecture.layers]]
+# name = "adapters"
+# paths = ["src/adapters/**"]
+# may-use = ["domain", "application"]
+
+# Dependency policy for every Cargo.toml in the scan. Skipped until a rule is set.
+# [deps]
+# Every dependency must be listed, by package name. Workspace members need no entry.
+# allowed = ["anyhow", "serde", "serde_json"]
+# Never accepted
+# forbidden = ["openssl"]
+# Report dependencies that no source file of the package references
+# deny-unused = true
+# Packages exempt from the unused rule
+# ignore-unused = []
+# max-violations = 0
 
 [scan]
 # Apply project Git ignore rules, including nested .gitignore files.

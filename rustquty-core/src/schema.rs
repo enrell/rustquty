@@ -40,6 +40,32 @@ pub struct CollectorsSummary {
     pub loc: LocResult,
     pub size: SizeResult,
     pub complexity: ComplexityResult,
+    #[serde(default)]
+    pub architecture: ArchitectureResult,
+    #[serde(default)]
+    pub deps: DepsResult,
+}
+
+impl CollectorsSummary {
+    /// Every collector's name and status.
+    pub fn statuses(&self) -> [(&'static str, &CollectorStatus); 14] {
+        [
+            ("fmt", &self.fmt.status),
+            ("clippy", &self.clippy.status),
+            ("tests", &self.tests.status),
+            ("coverage", &self.coverage.status),
+            ("deny", &self.deny.status),
+            ("audit", &self.audit.status),
+            ("hack", &self.hack.status),
+            ("mutants", &self.mutants.status),
+            ("duplicates", &self.duplicates.status),
+            ("loc", &self.loc.status),
+            ("size", &self.size.status),
+            ("complexity", &self.complexity.status),
+            ("architecture", &self.architecture.status),
+            ("deps", &self.deps.status),
+        ]
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -77,6 +103,27 @@ pub struct TestResult {
     pub ignored: u32,
     #[serde(default)]
     pub runner: Option<String>,
+    /// Wall-clock time of the test run, without the build when a time budget is set.
+    #[serde(default)]
+    pub duration_ms: u64,
+    /// The run hit `[gate.tests].timeout-seconds` and was killed.
+    #[serde(default)]
+    pub timed_out: bool,
+    /// Tests over `[gate.tests].max-test-seconds`, or still running when the run was killed.
+    #[serde(default)]
+    pub slow_tests: Vec<TestTiming>,
+    /// The slowest tests of the run, longest first. Empty when the runner reports no timing.
+    #[serde(default)]
+    pub slowest_tests: Vec<TestTiming>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TestTiming {
+    pub name: String,
+    pub seconds: f64,
+    /// Runner status, lowercase: `pass`, `fail`, `timeout`, or `running` when killed mid-run.
+    pub status: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -84,6 +131,17 @@ pub struct TestResult {
 pub struct CoverageResult {
     pub status: CollectorStatus,
     pub line_percent: f64,
+    /// Files under `[gate.coverage].min-file-line-percent`, lowest first.
+    #[serde(default)]
+    pub files_below_minimum: Vec<FileCoverage>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct FileCoverage {
+    pub file: String,
+    pub line_percent: f64,
+    pub threshold: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -225,6 +283,8 @@ pub struct ComplexityResult {
     #[serde(default)]
     pub complex_functions: u32,
     #[serde(default)]
+    pub max_loop_nesting: u32,
+    #[serde(default)]
     pub violations: Vec<ComplexityViolation>,
 }
 
@@ -241,6 +301,91 @@ pub struct ComplexityViolation {
     pub actual: u32,
     pub threshold: u32,
     pub severity: String,
+}
+
+/// Result of the architecture rules: which layer may depend on which layer and crate.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ArchitectureResult {
+    pub status: CollectorStatus,
+    pub files: u32,
+    pub unassigned_files: u32,
+    /// Source files that did not parse and were not checked.
+    pub unparsed_files: Vec<String>,
+    /// Every dependency seen between two layers, allowed or not.
+    pub layer_dependencies: Vec<LayerDependency>,
+    /// Every external crate seen in a layer, allowed or not.
+    pub crate_usage: Vec<CrateUsage>,
+    pub violations: Vec<PolicyViolation>,
+}
+
+impl Default for ArchitectureResult {
+    fn default() -> Self {
+        Self {
+            status: CollectorStatus::Skipped,
+            files: 0,
+            unassigned_files: 0,
+            unparsed_files: Vec::new(),
+            layer_dependencies: Vec::new(),
+            crate_usage: Vec::new(),
+            violations: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct LayerDependency {
+    pub from: String,
+    pub to: String,
+    pub references: u32,
+    pub allowed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CrateUsage {
+    pub layer: String,
+    #[serde(rename = "crate")]
+    pub krate: String,
+    pub references: u32,
+    pub allowed: bool,
+}
+
+/// Result of the rules for dependencies declared in `Cargo.toml`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DepsResult {
+    pub status: CollectorStatus,
+    pub manifests: u32,
+    pub dependencies: u32,
+    pub violations: Vec<PolicyViolation>,
+}
+
+impl Default for DepsResult {
+    fn default() -> Self {
+        Self {
+            status: CollectorStatus::Skipped,
+            manifests: 0,
+            dependencies: 0,
+            violations: Vec::new(),
+        }
+    }
+}
+
+/// A broken architecture or dependency rule.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "camelCase")]
+pub struct PolicyViolation {
+    pub file: String,
+    pub line: u32,
+    #[serde(rename = "ruleId")]
+    pub rule_id: String,
+    /// The path or package the rule is about, as written in the source.
+    pub subject: String,
+    #[serde(default)]
+    pub layer: Option<String>,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

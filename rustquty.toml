@@ -11,3 +11,68 @@ max-parameters-per-function = 7
 min-coverage-percent = 80.0
 max-clippy-warnings = 0
 max-line-length = 120
+
+# A collector listed here fails the gate when it does not run. Add "coverage" once
+# cargo-llvm-cov is installed wherever the gate runs: without it the coverage minimum above is
+# skipped, not checked.
+[gate]
+require = ["fmt", "clippy", "tests", "architecture", "deps"]
+
+[gate.complexity]
+max-loop-nesting = 3
+deny-branching-recursion = true
+
+# Dependency direction inside the workspace. The first layer whose paths match a file owns it.
+[architecture]
+require-layer = true
+
+[[architecture.layers]]
+name = "schema"
+paths = ["rustquty-core/src/schema.rs"]
+may-use = []
+allowed-crates = ["serde", "serde_json", "thiserror"]
+
+[[architecture.layers]]
+name = "config"
+paths = [
+    "rustquty-core/src/config.rs",
+    "rustquty-core/src/context.rs",
+    "rustquty-core/src/layers.rs",
+    "rustquty-core/src/source.rs",
+    "rustquty-core/src/util.rs",
+]
+may-use = []
+
+[[architecture.layers]]
+name = "analysis"
+paths = ["rustquty-core/src/analysis/**"]
+may-use = ["config"]
+forbidden-imports = ["std::process"]
+
+[[architecture.layers]]
+name = "collectors"
+paths = ["rustquty-core/src/collector/**"]
+may-use = ["schema", "config", "analysis"]
+
+[[architecture.layers]]
+name = "gate"
+paths = ["rustquty-core/src/gate.rs", "rustquty-core/src/gate/**", "rustquty-core/src/baseline.rs"]
+may-use = ["schema", "config"]
+forbidden-imports = ["std::process"]
+
+[[architecture.layers]]
+name = "core-api"
+paths = ["rustquty-core/src/lib.rs"]
+
+[[architecture.layers]]
+name = "cli"
+paths = ["rustquty/**"]
+may-use = ["core-api", "schema", "config", "collectors", "gate"]
+allowed-crates = ["anyhow", "clap", "serde_json"]
+
+[deps]
+allowed = [
+    "anyhow", "clap", "globset", "ignore", "proc-macro2", "rayon", "serde", "serde_json", "syn",
+    "tempfile", "thiserror", "toml",
+]
+deny-unused = true

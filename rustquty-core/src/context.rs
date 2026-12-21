@@ -41,45 +41,50 @@ pub enum CollectorName {
     Loc,
     Size,
     Complexity,
+    Architecture,
+    Deps,
+}
+
+impl CollectorName {
+    /// Every collector, in declaration order, with the name used on the command line and in
+    /// `rustquty.toml`.
+    pub const ALL: [(CollectorName, &'static str); 14] = [
+        (CollectorName::Fmt, "fmt"),
+        (CollectorName::Clippy, "clippy"),
+        (CollectorName::Tests, "tests"),
+        (CollectorName::Coverage, "coverage"),
+        (CollectorName::Deny, "deny"),
+        (CollectorName::Audit, "audit"),
+        (CollectorName::Hack, "hack"),
+        (CollectorName::Mutants, "mutants"),
+        (CollectorName::Duplicates, "duplicates"),
+        (CollectorName::Loc, "loc"),
+        (CollectorName::Size, "size"),
+        (CollectorName::Complexity, "complexity"),
+        (CollectorName::Architecture, "architecture"),
+        (CollectorName::Deps, "deps"),
+    ];
+
+    pub fn as_str(&self) -> &'static str {
+        Self::ALL[*self as usize].1
+    }
 }
 
 impl std::fmt::Display for CollectorName {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            CollectorName::Fmt => write!(f, "fmt"),
-            CollectorName::Clippy => write!(f, "clippy"),
-            CollectorName::Tests => write!(f, "tests"),
-            CollectorName::Coverage => write!(f, "coverage"),
-            CollectorName::Deny => write!(f, "deny"),
-            CollectorName::Audit => write!(f, "audit"),
-            CollectorName::Hack => write!(f, "hack"),
-            CollectorName::Mutants => write!(f, "mutants"),
-            CollectorName::Duplicates => write!(f, "duplicates"),
-            CollectorName::Loc => write!(f, "loc"),
-            CollectorName::Size => write!(f, "size"),
-            CollectorName::Complexity => write!(f, "complexity"),
-        }
+        f.write_str(self.as_str())
     }
 }
 
 impl std::str::FromStr for CollectorName {
     type Err = String;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.to_lowercase().as_str() {
-            "fmt" => Ok(CollectorName::Fmt),
-            "clippy" => Ok(CollectorName::Clippy),
-            "tests" => Ok(CollectorName::Tests),
-            "coverage" => Ok(CollectorName::Coverage),
-            "deny" => Ok(CollectorName::Deny),
-            "audit" => Ok(CollectorName::Audit),
-            "hack" => Ok(CollectorName::Hack),
-            "mutants" => Ok(CollectorName::Mutants),
-            "duplicates" => Ok(CollectorName::Duplicates),
-            "loc" => Ok(CollectorName::Loc),
-            "size" => Ok(CollectorName::Size),
-            "complexity" => Ok(CollectorName::Complexity),
-            _ => Err(format!("unknown collector: {}", s)),
-        }
+        let wanted = s.to_lowercase();
+        Self::ALL
+            .iter()
+            .find(|(_, name)| *name == wanted)
+            .map(|(collector, _)| *collector)
+            .ok_or_else(|| format!("unknown collector: {s}"))
     }
 }
 

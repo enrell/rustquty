@@ -5,6 +5,29 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0] - 2026-12-20
+
+### Added
+
+- `architecture` collector: `[architecture]` declares layers by path and what each may use (`may-use`, `allowed-crates`, `forbidden-imports`). A reference across a boundary is reported with `file:line` and a rule id (`architecture:layer-dependency`, `architecture:crate-not-allowed`, `architecture:forbidden-import`, `architecture:unassigned-file`). `--verbose` and `metricsSummary.json` also list the observed layer-to-layer and layer-to-crate dependencies.
+- `deps` collector: `[deps]` holds an allow-list and a deny-list for the dependencies each `Cargo.toml` declares, and `deny-unused` reports dependencies that no source file of the package references (`deps:not-allowed`, `deps:forbidden`, `deps:unused`).
+- `[gate] require` lists collectors that must run. A listed collector that is skipped fails the gate, so a missing tool such as `cargo-llvm-cov` no longer lets a coverage minimum pass unchecked.
+- `[gate.coverage] min-file-line-percent` sets a minimum line coverage per file.
+- `[gate.tests] timeout-seconds` stops a test run that exceeds its limit, with every process it started, and names the tests that had not finished. `max-test-seconds` sets a budget per test, enforced through `cargo-nextest`.
+- `[gate.complexity] max-loop-nesting` and `deny-branching-recursion` flag nested loops and recursion that branches on an argument stepping by a fixed amount (`complexity:max-loop-nesting`, `complexity:branching-recursion`), with `allow-branching-recursion` for reviewed functions.
+- `Config::parse` reads and validates the text of a `rustquty.toml`.
+
+### Changed
+
+- Human output prints the message of each gate violation under it, and the collector column is wider to fit `architecture`.
+- Mistakes in `[architecture]`, `[deps]`, `[gate.tests]`, and `[gate] require` are configuration errors (exit code 2): unknown keys, unknown collector or layer names, layers without paths, and invalid globs.
+- `rustquty-core`: `CollectorName` has the `Architecture` and `Deps` variants, and `CollectorsSummary`, `TestResult`, `CoverageResult`, `ComplexityResult`, `GateConfig`, `ConfigGate`, `ConfigGateCoverage`, and `ComplexityConfig` have new public fields. Code that matches the enum exhaustively or builds these structs without `..Default::default()` needs an update. Reports and baselines written by earlier versions are still read.
+
+### Fixed
+
+- The `tests` collector starts the runner with `CARGO_TERM_COLOR=never` and strips ANSI codes before reading its output. The summary parser expected plain text, while the workflow `rustquty ci` generates sets `CARGO_TERM_COLOR: always`.
+- Tests that `cargo-nextest` stopped at a timeout count as failures.
+
 ## [0.6.1] - 2026-12-04
 
 ### Fixed
@@ -224,7 +247,8 @@ max-nesting-depth = 5             # Optional
 | hack | `cargo-hack` | `cargo install cargo-hack` |
 | mutants | `cargo-mutants` | `cargo install cargo-mutants` |
 
-[unreleased]: https://github.com/enrell/rustquty/compare/v0.6.1...HEAD
+[unreleased]: https://github.com/enrell/rustquty/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/enrell/rustquty/compare/v0.6.1...v0.7.0
 [0.6.1]: https://github.com/enrell/rustquty/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/enrell/rustquty/compare/v0.5.0...v0.6.0
 [0.1.0]: https://github.com/enrell/rustquty/releases/tag/v0.1.0
